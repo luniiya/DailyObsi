@@ -9,17 +9,23 @@ import dev.ayaya.dailyobsi.todo.TodoCache
 import dev.ayaya.dailyobsi.todo.TodoDay
 import dev.ayaya.dailyobsi.todo.TodoException
 import dev.ayaya.dailyobsi.todo.TodoItem
+import dev.ayaya.dailyobsi.todo.TodoSlot
+import dev.ayaya.dailyobsi.todo.TodoSource
 import dev.ayaya.dailyobsi.todo.inOrder
 import dev.ayaya.dailyobsi.todo.parseTodoDay
 import dev.ayaya.dailyobsi.todo.reorderedIds
+import dev.ayaya.dailyobsi.todo.todoBlock
 import dev.ayaya.dailyobsi.todo.todoNeedsReload
 import dev.ayaya.dailyobsi.todo.withCompleted
+import dev.ayaya.dailyobsi.todo.withInserted
 import dev.ayaya.dailyobsi.widget.refreshTodoWidgets
 import dev.ayaya.dailyobsi.widget.scheduleTodoWidgetSync
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,10 +49,15 @@ data class TodoUiState(
     val offline: Boolean = false,
     val cachedAt: Long? = null,
     val message: String? = null,
+    /** The last delete or postpone, offered for a few seconds so it can be undone. */
+    val undo: TodoUndo? = null,
 ) {
     val connected: Boolean get() = accountName != null
     val canEdit: Boolean get() = day?.editable == true && fresh && !offline
 }
+
+/** "Deleted …" / "… comes back tomorrow", with the server's trash id that Undo restores. */
+data class TodoUndo(val trash: Long, val message: String)
 
 /**
  * The Nextcloud Daily Todo tab. Independent of the note: it follows the
@@ -62,6 +73,9 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
     private var dragging = false
     private var viewingToday = true
     private var loadJob: Job? = null
+    private var undoJob: Job? = null
+    /** Ids for rows shown before the server has given them one; negative, so never sent. */
+    private var nextPlaceholderId = -1L
     /** The cache or the account changed since the Todo widget last rendered. */
     private var widgetStale = false
 
@@ -79,7 +93,7 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
             // Show the cached copy right away while the real one loads.
             val cached = cache.load(key)?.let { entry -> runCatching { parseTodoDay(entry.json) }.getOrNull() }
             mutableState.update {
-                it.copy(requestedDate = key, day = cached, fresh = false, offline = false, message = null)
+                it.copy(requestedDate = key, day = cached, fresh = false, offline = false, message = null, undo = null)
             }
         }
         reload(silent = false)
@@ -156,8 +170,13 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
         },
     ) { client.complete(item.id, !item.completed) }
 
-    /** The "Add a task" box: the server slots it in with the day's tasks. */
-    fun add(title: String) = write { date -> client.createQuick(date, title) }
+    /** The "Add a task" box, once a gap is picked: the new item goes exactly there. */
+    fun addAt(title: String, slot: TodoSlot) {
+        val placeholder = TodoItem(id = nextPlaceholderId--, source = TodoSource.QUICK, title = title, completed = false, parentId = null)
+        write(optimistic = { withInserted(it, slot, placeholder) }) { date ->
+            client.createQuick(date, title, afterId = slot.afterId)
+        }
+    }
 
     /** A new line right below [item] (after its subtasks), at the same level. */
     fun addAfter(item: TodoItem, title: String, onCreated: (Long) -> Unit = {}) =
@@ -174,9 +193,45 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun delete(item: TodoItem) = write(
-        optimistic = { items -> items.filter { it.id != item.id && it.parentId != item.id } },
-    ) { client.delete(item.id) }
+    /** A task is trashed in Tasks too (with its subtasks); either way it can be undone for a moment. */
+    fun delete(item: TodoItem) = removeBlock(item) {
+        client.delete(item.id)?.let { TodoUndo(it, "Deleted \u201c${item.title}\u201d") }
+    }
+
+    /** Off today's list for [days] days; it's placed on that day when the day starts. */
+    fun postpone(item: TodoItem, days: Int) = removeBlock(item) {
+        val (trash, due) = client.postpone(item.id, days)
+        trash?.let { TodoUndo(it, "\u201c${item.title}\u201d comes back ${returnLabel(due, days)}") }
+    }
+
+    fun undo() {
+        val offer = mutableState.value.undo ?: return
+        dismissUndo()
+        write { client.restore(offer.trash) }
+    }
+
+    fun dismissUndo() {
+        undoJob?.cancel()
+        mutableState.update { it.copy(undo = null) }
+    }
+
+    /** [item] and its subtasks leave the list at once; [call] answers with what Undo would restore. */
+    private fun removeBlock(item: TodoItem, call: suspend () -> TodoUndo?) {
+        val items = mutableState.value.day?.items ?: return
+        val block = todoBlock(items, item.id)
+        write(optimistic = { list -> list.filter { it.id !in block } }) {
+            call()?.let(::offerUndo)
+        }
+    }
+
+    private fun offerUndo(offer: TodoUndo) {
+        undoJob?.cancel()
+        mutableState.update { it.copy(undo = offer) }
+        undoJob = viewModelScope.launch {
+            delay(UNDO_MS)
+            mutableState.update { if (it.undo == offer) it.copy(undo = null) else it }
+        }
+    }
 
     fun move(item: TodoItem, delta: Int) {
         val items = mutableState.value.day?.items ?: return
@@ -272,5 +327,14 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val POLL_INTERVAL_MS = 10_000L
+        private const val UNDO_MS = 8_000L
+        private val returnDayFormat = DateTimeFormatter.ofPattern("EEE d MMM")
+
+        /** "tomorrow", or the weekday and date, like the web UI's `whenLabel`. */
+        private fun returnLabel(due: String?, days: Int): String = when {
+            days == 1 -> "tomorrow"
+            due == null -> "in $days days"
+            else -> runCatching { "on " + LocalDate.parse(due).format(returnDayFormat) }.getOrElse { "in $days days" }
+        }
     }
 }

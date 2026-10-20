@@ -1,6 +1,7 @@
 package dev.ayaya.dailyobsi.todo
 
 import java.nio.file.Files
+import java.time.LocalDate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -119,7 +120,9 @@ class TodoModelsTest {
         assertFalse(canRename(item(1, title = "---")))
         assertTrue(canRename(item(1, source = TodoSource.TASK)))
         assertTrue(canDelete(item(1)))
+        assertTrue(canDelete(item(1, source = TodoSource.TASK)))
         assertFalse(canDelete(item(1, source = TodoSource.ROUTINE)))
+        assertFalse(canDelete(item(1, source = TodoSource.EVENT)))
         assertTrue(canAddSubtask(item(1)))
         assertFalse(canAddSubtask(item(3, parent = 2)))
     }
@@ -165,5 +168,62 @@ class TodoModelsTest {
         threads.forEach { it.join() }
         assertTrue(TodoCache(dir).load("2026-10-03")!!.json.startsWith("{\"n\":"))
         assertEquals(listOf("2026-10-03.json"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `only today's own items and unfinished top-level tasks can be postponed`() {
+        val today = TodoDay("2026-10-20", "2026-10-20", editable = true, future = false, items = items)
+        assertTrue(canPostpone(item(1), today))
+        assertTrue(canPostpone(item(1, source = TodoSource.TASK), today))
+        assertFalse(canPostpone(item(3, parent = 2, source = TodoSource.TASK), today))
+        assertFalse(canPostpone(item(1, source = TodoSource.TASK, done = true), today))
+        assertFalse(canPostpone(item(1, source = TodoSource.ROUTINE), today))
+        assertFalse(canPostpone(item(1, source = TodoSource.EVENT), today))
+        // Yesterday is still editable, but only today's items move.
+        assertFalse(canPostpone(item(1), today.copy(day = "2026-10-19")))
+        assertFalse(canPostpone(item(1), today.copy(editable = false)))
+    }
+
+    @Test
+    fun `postponing counts days from the server's today, 1 to 365`() {
+        assertEquals(1, postponeDays("2026-10-20", LocalDate.of(2026, 10, 21)))
+        assertEquals(12, postponeDays("2026-10-20", LocalDate.of(2026, 11, 1)))
+        assertNull(postponeDays("2026-10-20", LocalDate.of(2026, 10, 20)))
+        assertNull(postponeDays("2026-10-20", LocalDate.of(2027, 10, 21)))
+        assertNull(postponeDays("", LocalDate.of(2026, 10, 21)))
+    }
+
+    @Test
+    fun `delete and postpone answers carry the undo id and the return day`() {
+        assertEquals(7L, trashId("{\"trash\":7}"))
+        assertEquals(7L, trashId("{\"trash\":7,\"due\":\"2026-10-21\"}"))
+        assertEquals("2026-10-21", postponedUntil("{\"trash\":7,\"due\":\"2026-10-21\"}"))
+        assertNull(trashId("[]"))
+    }
+
+    @Test
+    fun `a new item can go between any two rows, at the level the server will give it`() {
+        // 1, 2 (with 3, 4 under it), 5
+        assertEquals(
+            listOf(
+                TodoSlot(afterId = 0, index = 0, parentId = null), // very top
+                TodoSlot(afterId = 1, index = 1, parentId = null), // 1 | 2
+                // no gap between 2 and its first subtask 3
+                TodoSlot(afterId = 3, index = 3, parentId = 2), // 3 | 4: a subtask of 2
+                TodoSlot(afterId = 2, index = 4, parentId = null), // 4 | 5: after 2's whole block
+                TodoSlot(afterId = 5, index = 5, parentId = null), // the end
+            ),
+            todoInsertSlots(items),
+        )
+        assertEquals(listOf(TodoSlot(0, 0, null)), todoInsertSlots(emptyList()))
+    }
+
+    @Test
+    fun `a placed item shows up in its gap right away`() {
+        val slot = todoInsertSlots(items).first { it.afterId == 3L }
+        val shown = withInserted(items, slot, item(-1))
+        assertEquals(listOf(1L, 2, 3, -1, 4, 5), shown.map { it.id })
+        assertEquals(2L, shown[3].parentId)
+        assertEquals(listOf(-1L, 1, 2, 3, 4, 5), withInserted(items, todoInsertSlots(items).first(), item(-1)).map { it.id })
     }
 }

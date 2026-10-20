@@ -3,6 +3,8 @@ package dev.ayaya.dailyobsi.todo
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 
 /** Where a Daily Todo item comes from (`daily_todo_items.source_type`). */
 enum class TodoSource { ROUTINE, EVENT, TASK, QUICK }
@@ -202,7 +204,70 @@ fun inOrder(items: List<TodoItem>, order: List<Long>): List<TodoItem> {
 fun canRename(item: TodoItem): Boolean =
     item.source != TodoSource.EVENT && separatorKind(item.title) == null
 
-fun canDelete(item: TodoItem): Boolean = item.source == TodoSource.QUICK
+/** Your own items, and tasks (which the server trashes in the Tasks app too, subtasks included). */
+fun canDelete(item: TodoItem): Boolean = item.source == TodoSource.QUICK || item.source == TodoSource.TASK
+
+/** Only today's items can be postponed: your own, and unfinished top-level tasks (a subtask
+ *  follows its parent, a finished task stays where it was done) -- the web UI's `canPostpone`. */
+fun canPostpone(item: TodoItem, day: TodoDay): Boolean {
+    if (!day.editable || day.day != day.logicalToday) return false
+    return when (item.source) {
+        TodoSource.QUICK -> true
+        TodoSource.TASK -> item.parentId == null && !item.completed
+        else -> false
+    }
+}
+
+/** How many days after [today] (`YYYY-MM-DD`) [target] is, if the server accepts it (1-365). */
+fun postponeDays(today: String, target: LocalDate): Int? {
+    val from = runCatching { LocalDate.parse(today) }.getOrNull() ?: return null
+    return ChronoUnit.DAYS.between(from, target).toInt().takeIf { it in 1..365 }
+}
+
+/** The `{ "trash": 7 }` answer to a delete or postpone: what Undo restores. */
+fun trashId(body: String): Long? = runCatching {
+    JsonParser.parseString(body).asJsonObject.long("trash")
+}.getOrNull()
+
+/** The `{ "due": "2026-10-21" }` part of a postpone answer: the day the item comes back. */
+fun postponedUntil(body: String): String? = runCatching {
+    JsonParser.parseString(body).asJsonObject.string("due")
+}.getOrNull()
+
+/**
+ * A gap between two rows where a new item can be dropped: the server's
+ * `afterId` ([afterId] 0 is the very top), the row index it appears above
+ * (`items.size` for the end), and the parent the new item gets there.
+ */
+data class TodoSlot(val afterId: Long, val index: Int, val parentId: Long?)
+
+/**
+ * Every place a new item can go, top to bottom. The server inserts after
+ * the anchor's whole block, at the anchor's level, so the gap between a
+ * parent and its first subtask isn't offered (it would land after the
+ * subtasks); between subtasks the new item is a subtask, and below a
+ * block's last subtask it's top level again.
+ */
+fun todoInsertSlots(items: List<TodoItem>): List<TodoSlot> {
+    val known = items.mapTo(HashSet()) { it.id }
+    val byId = items.associateBy { it.id }
+    val slots = mutableListOf(TodoSlot(afterId = 0, index = 0, parentId = null))
+    for ((index, item) in items.withIndex()) {
+        val nextParent = items.getOrNull(index + 1)?.let { parentKey(it, known) }
+        if (nextParent == item.id) continue
+        // The row on the next row's level that this gap comes after: the item, or one of its parents.
+        val chain = generateSequence(item) { parentKey(it, known)?.let(byId::get) }.take(20).toList()
+        val anchor = chain.firstOrNull { parentKey(it, known) == nextParent } ?: chain.last()
+        slots += TodoSlot(anchor.id, index + 1, parentKey(anchor, known))
+    }
+    return slots
+}
+
+/** [items] with [added] shown at [slot] until the server's list comes back. */
+fun withInserted(items: List<TodoItem>, slot: TodoSlot, added: TodoItem): List<TodoItem> {
+    val at = slot.index.coerceIn(0, items.size)
+    return items.take(at) + added.copy(parentId = slot.parentId) + items.drop(at)
+}
 
 /** Checklists are one level deep (the server re-parents deeper ones anyway). */
 fun canAddSubtask(item: TodoItem): Boolean =

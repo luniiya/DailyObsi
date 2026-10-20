@@ -90,8 +90,19 @@ class NextcloudTodoClient(context: Context) {
         request("PUT", "/api/items/$id", mapOf("title" to title))
     }
 
-    suspend fun delete(id: Long) {
-        request("DELETE", "/api/items/$id")
+    /** Deletes a quick item, or trashes a task (and its subtasks) in Tasks too. Returns the undo id. */
+    suspend fun delete(id: Long): Long? = trashId(request("DELETE", "/api/items/$id"))
+
+    /** Takes one of today's items off the list for [days] days (1 = tomorrow); a task moves in
+     *  Tasks too. Returns the undo id and the day it comes back. */
+    suspend fun postpone(id: Long, days: Int): Pair<Long?, String?> {
+        val answer = request("POST", "/api/items/$id/postpone", mapOf("days" to days))
+        return trashId(answer) to postponedUntil(answer)
+    }
+
+    /** Undo a delete or postpone: back where it was (or to today if its day is closed by now). */
+    suspend fun restore(trash: Long) {
+        request("POST", "/api/trash/$trash/restore", mapOf("today" to false))
     }
 
     private suspend fun request(method: String, path: String, body: Any? = null): String =

@@ -69,7 +69,9 @@ HTTP 400 `{ "error": "message" }`: show that message.
 | reorder day | `PUT /api/day/{date}/order` | `{ "ids": [..all ids in order..] }` |
 | add | `POST /api/day/{date}/quick` | `{ "title", "parentId"?, "afterId"? }` → `{ "id" }` |
 | rename | `PUT /api/items/{id}` | `{ "title" }` |
-| delete (quick only) | `DELETE /api/items/{id}` | |
+| delete (quick, or task: trashed in Tasks too) | `DELETE /api/items/{id}` | → `{ "trash" }` |
+| postpone (today's items only) | `POST /api/items/{id}/postpone` | `{ "days": 1..365 }` → `{ "trash", "due" }` |
+| undo a delete/postpone | `POST /api/trash/{trash}/restore` | `{ "today": false }` |
 | shared lists | `GET /api/shared` | (day calls then take `?owner=`) |
 
 Day response:
@@ -157,7 +159,7 @@ permission. All calls go on `Dispatchers.IO`, same rule as SAF.
   reached, the cached list shows with an "Offline · list from HH:MM" banner
   and is read-only until a refresh succeeds. Errors the server returned
   (HTTP 400 with a message) are shown and keep the live list.
-- **Not done yet:** widgets for the todo list, hide-completed toggle, shared
+- **Not done yet:** hide-completed toggle, shared
   lists (`?owner=`), classic layout.
 
 ## Live sync between phone and web (2026-10-03)
@@ -231,3 +233,71 @@ The user asked for a Todo widget that refreshes rarely (battery) but still refre
   - **A new day with nothing cached**: it asks for a one-time sync, throttled to once every 5 minutes so an unreachable server can't loop.
 - **Network calls** run in the worker or inline in the action's own suspend call. They never go to a detached scope, which `WidgetKeys.kt` explains got deferred by background limits. They're serialized by a mutex and have a 20s timeout. Offline keeps the cached list. A failed tick reverts and shows the error on the widget.
 - The fetch-with-rollover logic is shared with the tab: `NextcloudTodoClient.dayFollowingRollover`.
+
+## Delete tasks, postpone, place new items (2026-10-20)
+
+The plugin got a lot of changes after 2026-10-03 (postpone, a Postponed page, undo, task
+delete, a task editor, stats, overdue). The phone now does these three:
+
+- **Delete works on tasks too.** The server trashes the task and its subtask tree in Tasks.
+  The phone asks first ("Delete from Tasks"), like the web. Quick items delete without a
+  prompt. Both show an **Undo** snackbar for 8s (`TodoUndo`, `POST /api/trash/{id}/restore`).
+- **Postpone…** (⋯ menu): only on today's list (`day == logicalToday`), for quick items and
+  unfinished top-level tasks (`canPostpone`, the web's rule). A date picker defaults to
+  tomorrow and allows up to 365 days ahead of the server's today (`postponeDays`). The item
+  leaves the list and comes back when that day starts. A task's dates move in Tasks. A
+  repeating task is refused by the server, and its message is shown. Undo is offered.
+- **New items are placed by hand.** "Add a task" no longer drops the item in the server's
+  Day-items slot. After pressing add, the list shows a "+" gap between rows (a banner says
+  "Tap where … goes"; Cancel / Back puts the text back in the box). Tapping a gap sends
+  `afterId` (`todoInsertSlots`). The server inserts after the anchor's whole block at the
+  anchor's level, so there's no gap between a parent and its first subtask. Gaps between
+  subtasks add a subtask, and the gap below a block's last subtask is top level. The row
+  shows at once with a negative placeholder id (`withInserted`) until the reload.
+- **"Deleted task comes back every day"** was a server bug. Rollover re-ran on an
+  already-carried day and ignored the trash. The fix is in the plugin's working tree (uncommitted as of 2026-10-20)
+  (`carryForward` skips trashed items, and the rollover runs once per day). There was
+  nothing to change on the phone.
+
+Not done on the phone: the Postponed page / restore-to-today, the task editor
+(`/api/items/{id}/task`), the overdue nudge, stats, shared lists.
+
+## Re-parenting: plugin request (2026-10-20, not built yet)
+
+The user wants to turn an item into a subtask (and back). The plugin has no route that
+changes `parent_id` (`reorder` only sets positions), so this needs a plugin change. The
+plugin is read-only from this repo, so hand this to the plugin's agent:
+
+> Add a way to change an item's parent, for the DailyObsi Android app and the web UI.
+>
+> **Route:** `PUT /api/items/{id}/parent` with `{ "parentId": 42 }` to make the item a
+> subtask of 42, or `{ "parentId": null }` to make it top level again. Answer `{}` on
+> success, HTTP 400 `{ "error": "…" }` otherwise, like the other routes.
+>
+> **Rules** (keep checklists one level deep, like `insertQuick`):
+> - The day must be editable (`assertEditable`).
+> - The new parent must be on the same day, top level, not a separator, and not the item itself.
+> - An item that has subtasks can't become a subtask ("Move its subtasks out first").
+> - **Quick items:** only `parent_id` changes. They can go under any non-separator parent
+>   (quick, task, routine, event).
+> - **Tasks:** the nesting has to live in Tasks too, because `reconcile` re-syncs a task's
+>   `parent_id` from CalDAV ("nesting always") and would undo a DB-only change. So set or
+>   remove `RELATED-TO;RELTYPE=PARENT` on the VTODO (in `CalDavAdapter`, next to
+>   `setTaskTitle`), and only allow a task parent from the same task list. Refuse anything
+>   else with a clear message.
+> - **Routines and events:** refuse. Their nesting comes from the template or the calendar,
+>   and `reconcile` would put it back.
+> - **Position:** becoming a subtask puts the item after the new parent's last subtask.
+>   Leaving a parent puts it right after the old parent's block. Shift positions like
+>   `insertQuick` does, so nothing else moves.
+> - It's part of the day's `version`, so other clients pick it up on their next poll.
+> - Log it in Activity like the other edits.
+>
+> **Web UI:** "Make subtask" (of the top-level row above it) and "Move out of subtask" in the
+> row menu, and Tab / Shift+Tab while the Move bubble is open.
+>
+> Add unit tests for the rules above, including the task case writing `RELATED-TO`.
+
+Phone side, once the route exists: horizontal swipe on a row to indent/outdent (the gesture
+reading mode already uses for checkboxes), plus "Make subtask" / "Move out of subtask" in the
+⋯ menu as the fallback. Indent makes the item a subtask of the nearest top-level row above it.

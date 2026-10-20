@@ -23,6 +23,22 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.zIndex
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.ui.platform.LocalFocusManager
+import dev.ayaya.dailyobsi.todo.TodoSlot
+import dev.ayaya.dailyobsi.todo.canPostpone
+import dev.ayaya.dailyobsi.todo.postponeDays
+import dev.ayaya.dailyobsi.todo.todoInsertSlots
+import java.time.LocalDate
+import java.time.ZoneOffset
 import dev.ayaya.dailyobsi.todo.inOrder
 import dev.ayaya.dailyobsi.todo.todoBlock
 import dev.ayaya.dailyobsi.todo.todoNeighbor
@@ -43,7 +59,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,6 +67,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -122,6 +138,19 @@ fun TodoTab(
 ) {
     val day = state.day
     var draft by remember(state.requestedDate) { mutableStateOf<Draft?>(null) }
+    // "Add a task" doesn't add straight away: [placing] is the typed title while the
+    // list shows a gap between every two rows, and tapping one puts it there.
+    var addText by remember(state.requestedDate) { mutableStateOf("") }
+    var placing by remember(state.requestedDate) { mutableStateOf<String?>(null) }
+    var confirmDelete by remember { mutableStateOf<TodoItem?>(null) }
+    var postponing by remember { mutableStateOf<TodoItem?>(null) }
+    val focusManager = LocalFocusManager.current
+
+    fun stopPlacing() {
+        placing?.let { addText = it }
+        placing = null
+    }
+    BackHandler(enabled = placing != null, onBack = ::stopPlacing)
     val listState = rememberLazyListState()
     val latestOnAtTopChanged by rememberUpdatedState(onAtTopChanged)
     val latestItems by rememberUpdatedState(day?.items.orEmpty())
@@ -199,6 +228,12 @@ fun TodoTab(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 icon = { Icon(Icons.Filled.CloudOff, contentDescription = null) },
             ) { TextButton(onClick = model::refresh) { Text("Retry") } }
+        } else if (placing != null && state.canEdit) {
+            Banner(
+                "Tap where \u201c$placing\u201d goes",
+                MaterialTheme.colorScheme.primary,
+                icon = { Icon(Icons.Filled.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            ) { TextButton(onClick = ::stopPlacing) { Text("Cancel") } }
         } else if (day != null && !day.editable) {
             Banner(
                 if (day.future) "This day hasn't started yet." else "This day is read-only.",
@@ -219,6 +254,21 @@ fun TodoTab(
                     val depths = remember(items) { todoDepths(items) }
                     val dragBlock = dragId?.let { todoBlock(items, it) }.orEmpty()
                     val checkable = todoCheckable(items)
+                    val placingTitle = placing?.takeIf { state.canEdit }
+                    val slots = remember(items, placingTitle != null) {
+                        if (placingTitle == null) emptyMap() else todoInsertSlots(items).associateBy { it.index }
+                    }
+                    fun place(slot: TodoSlot) {
+                        val title = placingTitle ?: return
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        placing = null
+                        model.addAt(title, slot)
+                    }
+                    @Composable
+                    fun Slot(slot: TodoSlot) = PlaceSlot(
+                        depth = slot.parentId?.let { (depths[it] ?: 0) + 1 } ?: 0,
+                        onClick = { place(slot) },
+                    )
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
@@ -243,7 +293,16 @@ fun TodoTab(
                                 )
                                 if (state.canEdit) {
                                     Spacer(Modifier.height(10.dp))
-                                    AddBox(onAdd = model::add)
+                                    AddBox(
+                                        text = addText,
+                                        onTextChange = { addText = it },
+                                        onAdd = { title ->
+                                            focusManager.clearFocus()
+                                            draft = null
+                                            addText = ""
+                                            placing = title
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -261,8 +320,11 @@ fun TodoTab(
                                 )
                             }
                         }
-                        items(items, key = { it.id }) { item ->
+                        itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
                             val depth = depths[item.id] ?: 0
+                            // Rows wait while a new item is being placed, and one only on screen
+                            // (not saved yet, negative id) can't be acted on.
+                            val rowCanEdit = state.canEdit && placingTitle == null && item.id > 0
                             // A just-added item isn't in the list until the reload lands; keep
                             // the line under the previous one meanwhile.
                             val rowDraft = draft?.takeIf {
@@ -280,8 +342,8 @@ fun TodoTab(
                                     }.background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                 } else {
                                     Modifier.animateItem()
-                                }).pointerInput(item.id, state.canEdit) {
-                                    if (!state.canEdit) return@pointerInput
+                                }).pointerInput(item.id, rowCanEdit) {
+                                    if (!rowCanEdit) return@pointerInput
                                     detectDragGesturesAfterLongPress(
                                         onDragStart = {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -301,11 +363,13 @@ fun TodoTab(
                                     )
                                 },
                             ) {
+                                slots[index]?.let { Slot(it) }
                                 TodoRow(
                                     item = item,
                                     depth = depth,
                                     subtitle = subtitle(item, items),
-                                    canEdit = state.canEdit,
+                                    canEdit = rowCanEdit,
+                                    canPostpone = canPostpone(item, day),
                                     renaming = rowDraft?.kind == Draft.Kind.RENAME,
                                     canMoveUp = reorderedIds(items, item.id, -1) != null,
                                     canMoveDown = reorderedIds(items, item.id, 1) != null,
@@ -318,7 +382,10 @@ fun TodoTab(
                                     onCancel = { draft = null },
                                     onAddSubtask = { draft = Draft(Draft.Kind.SUBTASK, item.id) },
                                     onMove = { delta -> model.move(item, delta) },
-                                    onDelete = { model.delete(item) },
+                                    onPostpone = { postponing = item },
+                                    onDelete = {
+                                        if (item.source == TodoSource.TASK) confirmDelete = item else model.delete(item)
+                                    },
                                 )
                                 if (rowDraft != null && rowDraft.kind != Draft.Kind.RENAME) {
                                     val sub = rowDraft.kind == Draft.Kind.SUBTASK
@@ -338,10 +405,99 @@ fun TodoTab(
                                 }
                             }
                         }
+                        slots[items.size]?.let { slot -> item(key = "slot-end") { Slot(slot) } }
                     }
                 }
             }
+            state.undo?.let { undo ->
+                Snackbar(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 12.dp,
+                    ),
+                    action = { TextButton(onClick = model::undo) { Text("Undo") } },
+                    dismissAction = {
+                        IconButton(onClick = model::dismissUndo) { Icon(Icons.Filled.Close, contentDescription = "Dismiss") }
+                    },
+                ) { Text(undo.message, maxLines = 2) }
+            }
         }
+    }
+
+    confirmDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete task?") },
+            text = { Text("Delete \u201c${item.title}\u201d and its subtasks from the Tasks app too? You can undo this for a few seconds.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = null; model.delete(item) }) { Text("Delete from Tasks") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
+        )
+    }
+    postponing?.let { item ->
+        PostponeDialog(
+            item = item,
+            today = day?.logicalToday.orEmpty(),
+            onPick = { days -> postponing = null; model.postpone(item, days) },
+            onDismiss = { postponing = null },
+        )
+    }
+}
+
+/** A gap a new item can be dropped into while placing: a "+" and an accent line at its level. */
+@Composable
+private fun PlaceSlot(depth: Int, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(start = INDENT * depth + 4.dp, end = 8.dp)
+            .height(36.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClickLabel = "Place here", onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Add, contentDescription = "Place here", tint = colors.primary, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        HorizontalDivider(Modifier.weight(1f), thickness = 2.dp, color = colors.primary.copy(alpha = 0.45f))
+    }
+}
+
+/** Pick the day an item comes back: tomorrow by default, up to a year ahead of the server's today. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PostponeDialog(item: TodoItem, today: String, onPick: (Int) -> Unit, onDismiss: () -> Unit) {
+    val start = remember(today) { runCatching { LocalDate.parse(today) }.getOrElse { LocalDate.now() } }
+    fun dateOf(millis: Long) = java.time.Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+    val years = start.year..start.plusDays(365).year
+    val pickerState = rememberDatePickerState(
+        initialSelectedDateMillis = start.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+        yearRange = years,
+        selectableDates = remember(today) {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) = postponeDays(today, dateOf(utcTimeMillis)) != null
+                override fun isSelectableYear(year: Int) = year in years
+            }
+        },
+    )
+    val days = pickerState.selectedDateMillis?.let { postponeDays(today, dateOf(it)) }
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = { days?.let(onPick) }, enabled = days != null) { Text("Postpone") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    ) {
+        DatePicker(
+            state = pickerState,
+            title = {
+                Text(
+                    "Postpone \u201c${item.title}\u201d",
+                    Modifier.padding(start = 24.dp, end = 12.dp, top = 16.dp),
+                    maxLines = 2,
+                )
+            },
+        )
     }
 }
 
@@ -366,20 +522,18 @@ private fun Banner(
 /** "Add a task": a soft rounded pill (no outline) that lights up in the accent
  *  colour when focused. Enter adds and the box stays focused for the next one. */
 @Composable
-private fun AddBox(onAdd: (String) -> Unit) {
-    var text by remember { mutableStateOf("") }
+private fun AddBox(text: String, onTextChange: (String) -> Unit, onAdd: (String) -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val colors = MaterialTheme.colorScheme
     fun submit() {
         val title = text.trim()
-        if (title.isNotEmpty()) onAdd(title)
-        text = ""
+        if (title.isNotEmpty()) onAdd(title) else onTextChange("")
     }
     val shape = RoundedCornerShape(24.dp)
     BasicTextField(
         value = text,
-        onValueChange = { text = it.replace("\n", "") },
+        onValueChange = { onTextChange(it.replace("\n", "")) },
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
         interactionSource = interaction,
@@ -425,6 +579,7 @@ private fun TodoRow(
     depth: Int,
     subtitle: String,
     canEdit: Boolean,
+    canPostpone: Boolean,
     renaming: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -434,6 +589,7 @@ private fun TodoRow(
     onCancel: () -> Unit,
     onAddSubtask: () -> Unit,
     onMove: (Int) -> Unit,
+    onPostpone: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val separator = separatorKind(item.title)
@@ -456,6 +612,8 @@ private fun TodoRow(
                         onRename = onStartRename,
                         onAddSubtask = onAddSubtask,
                         onMove = onMove,
+                        canPostpone = canPostpone,
+                        onPostpone = onPostpone,
                         onDelete = onDelete,
                     )
                 }
@@ -511,6 +669,8 @@ private fun TodoRow(
                 onRename = onStartRename,
                 onAddSubtask = onAddSubtask,
                 onMove = onMove,
+                canPostpone = canPostpone,
+                onPostpone = onPostpone,
                 onDelete = onDelete,
             )
         } else {
@@ -527,6 +687,8 @@ private fun RowMenu(
     onRename: () -> Unit,
     onAddSubtask: () -> Unit,
     onMove: (Int) -> Unit,
+    canPostpone: Boolean,
+    onPostpone: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -561,6 +723,13 @@ private fun RowMenu(
                 enabled = canMoveDown,
                 onClick = { open = false; onMove(1) },
             )
+            if (canPostpone) {
+                DropdownMenuItem(
+                    text = { Text("Postpone\u2026") },
+                    leadingIcon = { Icon(Icons.Filled.Schedule, null) },
+                    onClick = { open = false; onPostpone() },
+                )
+            }
             if (canDelete(item)) {
                 DropdownMenuItem(
                     text = { Text("Delete") },
