@@ -93,6 +93,11 @@ class NextcloudTodoClient(context: Context) {
     /** Deletes a quick item, or trashes a task (and its subtasks) in Tasks too. Returns the undo id. */
     suspend fun delete(id: Long): Long? = trashId(request("DELETE", "/api/items/$id"))
 
+    /** Makes [id] a subtask of [parentId], or (null) a top-level item again; a task's parent changes in Tasks too. */
+    suspend fun setParent(id: Long, parentId: Long?) {
+        request("PUT", "/api/items/$id/parent", mapOf("parentId" to parentId))
+    }
+
     /** Takes one of today's items off the list for [days] days (1 = tomorrow); a task moves in
      *  Tasks too. Returns the undo id and the day it comes back. */
     suspend fun postpone(id: Long, days: Int): Pair<Long?, String?> {

@@ -34,7 +34,11 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.ui.platform.LocalFocusManager
 import dev.ayaya.dailyobsi.todo.TodoSlot
+import dev.ayaya.dailyobsi.todo.canMoveOut
 import dev.ayaya.dailyobsi.todo.canPostpone
+import dev.ayaya.dailyobsi.todo.todoNewParent
+import androidx.compose.material.icons.automirrored.filled.FormatIndentDecrease
+import androidx.compose.material.icons.automirrored.filled.FormatIndentIncrease
 import dev.ayaya.dailyobsi.todo.postponeDays
 import dev.ayaya.dailyobsi.todo.todoInsertSlots
 import java.time.LocalDate
@@ -370,6 +374,7 @@ fun TodoTab(
                                     subtitle = subtitle(item, items),
                                     canEdit = rowCanEdit,
                                     canPostpone = canPostpone(item, day),
+                                    newParent = todoNewParent(items, item.id),
                                     renaming = rowDraft?.kind == Draft.Kind.RENAME,
                                     canMoveUp = reorderedIds(items, item.id, -1) != null,
                                     canMoveDown = reorderedIds(items, item.id, 1) != null,
@@ -383,6 +388,7 @@ fun TodoTab(
                                     onAddSubtask = { draft = Draft(Draft.Kind.SUBTASK, item.id) },
                                     onMove = { delta -> model.move(item, delta) },
                                     onPostpone = { postponing = item },
+                                    onSetParent = { parent -> model.setParent(item, parent) },
                                     onDelete = {
                                         if (item.source == TodoSource.TASK) confirmDelete = item else model.delete(item)
                                     },
@@ -580,6 +586,7 @@ private fun TodoRow(
     subtitle: String,
     canEdit: Boolean,
     canPostpone: Boolean,
+    newParent: TodoItem?,
     renaming: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -590,6 +597,7 @@ private fun TodoRow(
     onAddSubtask: () -> Unit,
     onMove: (Int) -> Unit,
     onPostpone: () -> Unit,
+    onSetParent: (TodoItem?) -> Unit,
     onDelete: () -> Unit,
 ) {
     val separator = separatorKind(item.title)
@@ -614,6 +622,8 @@ private fun TodoRow(
                         onMove = onMove,
                         canPostpone = canPostpone,
                         onPostpone = onPostpone,
+                        newParent = newParent,
+                        onSetParent = onSetParent,
                         onDelete = onDelete,
                     )
                 }
@@ -671,6 +681,8 @@ private fun TodoRow(
                 onMove = onMove,
                 canPostpone = canPostpone,
                 onPostpone = onPostpone,
+                newParent = newParent,
+                onSetParent = onSetParent,
                 onDelete = onDelete,
             )
         } else {
@@ -689,6 +701,8 @@ private fun RowMenu(
     onMove: (Int) -> Unit,
     canPostpone: Boolean,
     onPostpone: () -> Unit,
+    newParent: TodoItem?,
+    onSetParent: (TodoItem?) -> Unit,
     onDelete: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -709,6 +723,20 @@ private fun RowMenu(
                     text = { Text("Add subtask") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, null) },
                     onClick = { open = false; onAddSubtask() },
+                )
+            }
+            if (newParent != null) {
+                DropdownMenuItem(
+                    text = { Text("Make subtask") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatIndentIncrease, null) },
+                    onClick = { open = false; onSetParent(newParent) },
+                )
+            }
+            if (canMoveOut(item)) {
+                DropdownMenuItem(
+                    text = { Text("Move out of subtask") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatIndentDecrease, null) },
+                    onClick = { open = false; onSetParent(null) },
                 )
             }
             DropdownMenuItem(

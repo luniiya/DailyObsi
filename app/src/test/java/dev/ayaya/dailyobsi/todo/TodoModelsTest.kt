@@ -226,4 +226,36 @@ class TodoModelsTest {
         assertEquals(2L, shown[3].parentId)
         assertEquals(listOf(-1L, 1, 2, 3, 4, 5), withInserted(items, todoInsertSlots(items).first(), item(-1)).map { it.id })
     }
+
+    @Test
+    fun `make subtask goes under the top-level row above, within the server's rules`() {
+        // 1, 2 (with 3, 4 under it), 5
+        assertNull(todoNewParent(items, 1)) // first row
+        assertNull(todoNewParent(items, 2)) // has subtasks
+        assertNull(todoNewParent(items, 3)) // already a subtask
+        assertEquals(2L, todoNewParent(items, 5)?.id)
+        val mixed = listOf(
+            item(1), item(2, source = TodoSource.TASK), item(3, source = TodoSource.TASK),
+            item(4, title = "---"), item(5), item(6, source = TodoSource.ROUTINE), item(7),
+        )
+        assertNull(todoNewParent(mixed, 2)) // a task doesn't go under a quick item
+        assertEquals(2L, todoNewParent(mixed, 3)?.id)
+        assertNull(todoNewParent(mixed, 5)) // a divider above stops it
+        assertNull(todoNewParent(mixed, 6)) // routines keep the template's nesting
+        assertEquals(6L, todoNewParent(mixed, 7)?.id) // but a quick item can go under one
+        assertTrue(canMoveOut(item(3, parent = 2)))
+        assertFalse(canMoveOut(item(3, parent = 2, source = TodoSource.ROUTINE)))
+        assertFalse(canMoveOut(item(1)))
+    }
+
+    @Test
+    fun `changing a parent moves the row where the server puts it`() {
+        val under = withParent(items, 5, 2)
+        assertEquals(listOf(1L, 2, 3, 4, 5), under.map { it.id })
+        assertEquals(2L, under.last().parentId)
+        val out = withParent(items, 3, null)
+        assertEquals(listOf(1L, 2, 4, 3, 5), out.map { it.id })
+        assertNull(out[3].parentId)
+        assertEquals(listOf(1L, 2, 3, 4, 5), withParent(items, 1, null).map { it.id })
+    }
 }

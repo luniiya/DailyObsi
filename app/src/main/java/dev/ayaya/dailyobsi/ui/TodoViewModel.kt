@@ -18,6 +18,7 @@ import dev.ayaya.dailyobsi.todo.todoBlock
 import dev.ayaya.dailyobsi.todo.todoNeedsReload
 import dev.ayaya.dailyobsi.todo.withCompleted
 import dev.ayaya.dailyobsi.todo.withInserted
+import dev.ayaya.dailyobsi.todo.withParent
 import dev.ayaya.dailyobsi.widget.refreshTodoWidgets
 import dev.ayaya.dailyobsi.widget.scheduleTodoWidgetSync
 import java.time.LocalDate
@@ -192,6 +193,11 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
             client.rename(item.id, trimmed)
         }
     }
+
+    /** [parent] null makes it top level again. */
+    fun setParent(item: TodoItem, parent: TodoItem?) = write(
+        optimistic = { withParent(it, item.id, parent?.id) },
+    ) { client.setParent(item.id, parent?.id) }
 
     /** A task is trashed in Tasks too (with its subtasks); either way it can be undone for a moment. */
     fun delete(item: TodoItem) = removeBlock(item) {

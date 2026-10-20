@@ -262,42 +262,26 @@ delete, a task editor, stats, overdue). The phone now does these three:
 Not done on the phone: the Postponed page / restore-to-today, the task editor
 (`/api/items/{id}/task`), the overdue nudge, stats, shared lists.
 
-## Re-parenting: plugin request (2026-10-20, not built yet)
+## Re-parenting: "Make subtask" / "Move out of subtask" (2026-10-20)
 
-The user wants to turn an item into a subtask (and back). The plugin has no route that
-changes `parent_id` (`reorder` only sets positions), so this needs a plugin change. The
-plugin is read-only from this repo, so hand this to the plugin's agent:
+The user wanted to turn an item into a subtask and back. The plugin had no route for it
+(`reorder` only sets positions). With the user's go-ahead, Claude wrote the plugin change too,
+as a patch prepared from a copy (the plugin otherwise stays read-only from this repo).
 
-> Add a way to change an item's parent, for the DailyObsi Android app and the web UI.
->
-> **Route:** `PUT /api/items/{id}/parent` with `{ "parentId": 42 }` to make the item a
-> subtask of 42, or `{ "parentId": null }` to make it top level again. Answer `{}` on
-> success, HTTP 400 `{ "error": "…" }` otherwise, like the other routes.
->
-> **Rules** (keep checklists one level deep, like `insertQuick`):
-> - The day must be editable (`assertEditable`).
-> - The new parent must be on the same day, top level, not a separator, and not the item itself.
-> - An item that has subtasks can't become a subtask ("Move its subtasks out first").
-> - **Quick items:** only `parent_id` changes. They can go under any non-separator parent
->   (quick, task, routine, event).
-> - **Tasks:** the nesting has to live in Tasks too, because `reconcile` re-syncs a task's
->   `parent_id` from CalDAV ("nesting always") and would undo a DB-only change. So set or
->   remove `RELATED-TO;RELTYPE=PARENT` on the VTODO (in `CalDavAdapter`, next to
->   `setTaskTitle`), and only allow a task parent from the same task list. Refuse anything
->   else with a clear message.
-> - **Routines and events:** refuse. Their nesting comes from the template or the calendar,
->   and `reconcile` would put it back.
-> - **Position:** becoming a subtask puts the item after the new parent's last subtask.
->   Leaving a parent puts it right after the old parent's block. Shift positions like
->   `insertQuick` does, so nothing else moves.
-> - It's part of the day's `version`, so other clients pick it up on their next poll.
-> - Log it in Activity like the other edits.
->
-> **Web UI:** "Make subtask" (of the top-level row above it) and "Move out of subtask" in the
-> row menu, and Tab / Shift+Tab while the Move bubble is open.
->
-> Add unit tests for the rules above, including the task case writing `RELATED-TO`.
+**Plugin** (`PUT /api/items/{id}/parent`, `{ "parentId": 42 }` or `null`; `BoardService::setParent`):
+- One level deep: the new parent is a top-level, non-divider row of the same day; an item
+  with subtasks can't become one; dividers can't be subtasks.
+- Quick items: only `parent_id` changes, and they can go under anything (task, routine, event).
+- Tasks: the nesting lives in Tasks, because `reconcile` re-syncs `parent_id` from RELATED-TO.
+  So a task only goes under a task of the same list, and `RELATED-TO;RELTYPE=PARENT` is
+  written first (`CalDavAdapter::setTaskParent` / `withParent`; other RELATED-TO links stay).
+- Routines and events are refused (template or calendar nesting).
+- Position: after the new parent's last subtask, or right after the old parent's block.
+- No Activity event: like reorders, it isn't "worth a line in a stream".
+- Web: "Make subtask" (under the top-level row above) / "Move out of subtask" in the row menu.
+- Tests: `tests/run-reparent.php` (real DB + DAV fixtures, rolled back), 4 vitest cases.
 
-Phone side, once the route exists: horizontal swipe on a row to indent/outdent (the gesture
-reading mode already uses for checkboxes), plus "Make subtask" / "Move out of subtask" in the
-⋯ menu as the fallback. Indent makes the item a subtask of the nearest top-level row above it.
+**Phone:** the same two entries in the ⋯ menu (`todoNewParent`, `canMoveOut`, the web's
+rules). The row moves at once where the server will put it (`withParent`). It's
+**menu only, no swipe**: the Todo tab lets the pager swipe between tabs, and a sideways row
+swipe would fight it.

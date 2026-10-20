@@ -269,6 +269,40 @@ fun withInserted(items: List<TodoItem>, slot: TodoSlot, added: TodoItem): List<T
     return items.take(at) + added.copy(parentId = slot.parentId) + items.drop(at)
 }
 
+/**
+ * The row "Make subtask" puts [id] under: the top-level row right above it, the web UI's
+ * `newParentFor`. Only quick items and tasks change parent (routines and events keep their
+ * template or calendar nesting), an item with subtasks stays top level, a divider above
+ * stops it, and a task only goes under a task (its nesting lives in Tasks).
+ */
+fun todoNewParent(items: List<TodoItem>, id: Long): TodoItem? {
+    val known = items.mapTo(HashSet()) { it.id }
+    val item = items.firstOrNull { it.id == id } ?: return null
+    if (parentKey(item, known) != null || separatorKind(item.title) != null) return null
+    if (item.source != TodoSource.QUICK && item.source != TodoSource.TASK) return null
+    if (items.any { parentKey(it, known) == id }) return null
+    val topLevel = items.filter { parentKey(it, known) == null }
+    val above = topLevel.getOrNull(topLevel.indexOfFirst { it.id == id } - 1) ?: return null
+    if (separatorKind(above.title) != null) return null
+    if (item.source == TodoSource.TASK && above.source != TodoSource.TASK) return null
+    return above
+}
+
+fun canMoveOut(item: TodoItem): Boolean =
+    item.parentId != null && (item.source == TodoSource.QUICK || item.source == TodoSource.TASK)
+
+/** [items] after `PUT /api/items/{id}/parent`, the server's way: [id] goes after the last
+ *  subtask of [parentId], or (null) right after the block of the parent it leaves. */
+fun withParent(items: List<TodoItem>, id: Long, parentId: Long?): List<TodoItem> {
+    val item = items.firstOrNull { it.id == id } ?: return items
+    val anchor = parentId ?: item.parentId ?: return items
+    val rest = items.filter { it.id != id }
+    val block = todoBlock(rest, anchor)
+    val at = rest.indexOfLast { it.id in block } + 1
+    if (at == 0) return items
+    return rest.take(at) + item.copy(parentId = parentId) + rest.drop(at)
+}
+
 /** Checklists are one level deep (the server re-parents deeper ones anyway). */
 fun canAddSubtask(item: TodoItem): Boolean =
     item.parentId == null && separatorKind(item.title) == null
