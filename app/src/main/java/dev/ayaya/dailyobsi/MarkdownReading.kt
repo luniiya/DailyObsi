@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -51,6 +52,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -314,9 +316,12 @@ fun MarkdownView(
     }
     val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues()
         .calculateBottomPadding()
+    // Long-press selects text (and drags across rows); taps still reach the
+    // checkbox/header handlers underneath.
+    SelectionContainer(modifier) {
     LazyColumn(
         state = listState,
-        modifier = modifier,
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = navBarBottomPadding),
     ) {
         items(visibleBlocks) { block ->
@@ -340,6 +345,7 @@ fun MarkdownView(
                 )
             }
         }
+    }
     }
 }
 

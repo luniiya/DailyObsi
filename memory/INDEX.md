@@ -1,1 +1,2 @@
 - [Release workflow](release-workflow.md) — Versioning and publishing the Android APK.
+- [Nextcloud Todo add-task bar](todo-add-bar.md) — Floating frosted bar; back/tab changes leave the field.

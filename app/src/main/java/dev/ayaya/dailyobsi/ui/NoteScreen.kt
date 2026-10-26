@@ -215,7 +215,7 @@ private fun TabbedNote(
                         }
                     }
                 }
-                TodoTab(todoState, todo, pageAtTop)
+                TodoTab(todoState, todo, pageAtTop, isActive = page == pager.currentPage)
             } else {
                 state.sections.firstOrNull { it.id == tab.id }?.let { section ->
                     SectionPage(section, state, model, onAtTopChanged = pageAtTop)

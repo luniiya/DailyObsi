@@ -1,7 +1,9 @@
 package dev.ayaya.dailyobsi.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,16 +18,20 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.ayaya.dailyobsi.model.memoryDates
 import dev.ayaya.dailyobsi.model.LayoutMode
 import dev.ayaya.dailyobsi.model.SaveStatus
 import dev.ayaya.dailyobsi.model.SectionMode
+
+private val DAY_FORMAT = java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -55,14 +61,22 @@ fun DailyTopBar(
             else if (state.isHistorical) {
                 Text("${state.viewingDate} · Read only", maxLines = 1)
             }
-            else if (writing) {
-                TextButton(
-                    onClick = model::saveNow,
-                    enabled = state.saveStatus !is SaveStatus.Saving,
-                ) { Text("Save") }
+            else Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    state.viewingDate.format(DAY_FORMAT),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                )
+                if (writing) {
+                    TextButton(
+                        onClick = model::saveNow,
+                        enabled = state.saveStatus !is SaveStatus.Saving,
+                    ) { Text("Save") }
+                } else if (showMemories) {
+                    Spacer(Modifier.width(12.dp))
+                    Box(Modifier.weight(1f)) { MemoryChips(state, model) }
+                }
             }
-            else if (showMemories) MemoryChips(state, model)
-            else Spacer(Modifier.width(1.dp))
         },
         actions = {
             if (state.showSettings) {

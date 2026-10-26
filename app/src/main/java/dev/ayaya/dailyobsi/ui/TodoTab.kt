@@ -1,5 +1,6 @@
 package dev.ayaya.dailyobsi.ui
 
+import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +16,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -49,6 +51,7 @@ import dev.ayaya.dailyobsi.todo.todoNeighbor
 import kotlin.math.abs
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -59,6 +62,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -101,14 +105,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import dev.ayaya.dailyobsi.todo.SeparatorKind
 import dev.ayaya.dailyobsi.todo.TodoItem
 import dev.ayaya.dailyobsi.todo.TodoSource
@@ -133,12 +151,13 @@ private data class Draft(val kind: Kind, val targetId: Long, val fallbackId: Lon
 }
 
 /** The Nextcloud Daily Todo tab: the server's list for the open note's date. */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TodoTab(
     state: TodoUiState,
     model: TodoViewModel,
     onAtTopChanged: (Boolean) -> Unit,
+    isActive: Boolean = true,
 ) {
     val day = state.day
     var draft by remember(state.requestedDate) { mutableStateOf<Draft?>(null) }
@@ -149,6 +168,31 @@ fun TodoTab(
     var confirmDelete by remember { mutableStateOf<TodoItem?>(null) }
     var postponing by remember { mutableStateOf<TodoItem?>(null) }
     val focusManager = LocalFocusManager.current
+    val keyboardVisible = WindowInsets.isImeVisible
+    var addFocused by remember(state.requestedDate) { mutableStateOf(false) }
+    var imeWasVisible by remember(state.requestedDate) { mutableStateOf(false) }
+
+    // A different day means a different list; don't carry focus across it.
+    LaunchedEffect(state.requestedDate) { focusManager.clearFocus(force = true) }
+    // Leave the add field when the tab goes away, so coming back doesn't land
+    // with the keyboard still up.
+    LaunchedEffect(isActive) {
+        if (!isActive) {
+            addFocused = false
+            focusManager.clearFocus(force = true)
+        }
+    }
+    // On Android 13+ the IME swallows the back press while the keyboard is up.
+    // Once it closes, drop focus too, so back really leaves the field.
+    LaunchedEffect(keyboardVisible, addFocused) {
+        if (keyboardVisible) {
+            imeWasVisible = true
+        } else if (imeWasVisible) {
+            imeWasVisible = false
+            if (addFocused) focusManager.clearFocus()
+        }
+    }
+    BackHandler(enabled = addFocused) { focusManager.clearFocus() }
 
     fun stopPlacing() {
         placing?.let { addText = it }
@@ -219,69 +263,122 @@ fun TodoTab(
             .collect { latestOnAtTopChanged(it) }
     }
 
-    Column(Modifier.fillMaxSize().imePadding()) {
-        state.message?.let { message ->
-            Banner(message, MaterialTheme.colorScheme.error) {
-                TextButton(onClick = model::clearMessage) { Text("Dismiss") }
-            }
-        }
-        if (state.offline) {
-            val since = state.cachedAt?.let { " · list from ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))}" }
-            Banner(
-                text = if (day != null) "Offline$since. Read-only until Nextcloud is back." else "Can't reach Nextcloud.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                icon = { Icon(Icons.Filled.CloudOff, contentDescription = null) },
-            ) { TextButton(onClick = model::refresh) { Text("Retry") } }
-        } else if (placing != null && state.canEdit) {
-            Banner(
-                "Tap where \u201c$placing\u201d goes",
-                MaterialTheme.colorScheme.primary,
-                icon = { Icon(Icons.Filled.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-            ) { TextButton(onClick = ::stopPlacing) { Text("Cancel") } }
-        } else if (day != null && !day.editable) {
-            Banner(
-                if (day.future) "This day hasn't started yet." else "This day is read-only.",
-                MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+    // The add bar floats over the list (the list scrolls behind it) instead of
+    // taking a row at the bottom. imePadding lifts the whole page, and with it
+    // the bar, clear of the keyboard.
+    val showAddBar = day != null && state.canEdit && placing == null
+    val addLayer = rememberGraphicsLayer()
+    val density = LocalDensity.current
+    val blurRadius = with(density) { 20.dp.toPx() }
+    val barSide = with(density) { 8.dp.toPx() }
+    val barBottom = with(density) { 8.dp.toPx() }
+    val barHeight = with(density) { 48.dp.toPx() }
+    val barCorner = with(density) { 24.dp.toPx() }
+    val canBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-        PullToRefreshBox(
-            isRefreshing = state.refreshing,
-            onRefresh = model::pullToRefresh,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-        ) {
-            when {
-                day == null && state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                day == null -> Unit
-                else -> {
-                    val items = preview ?: day.items
-                    val depths = remember(items) { todoDepths(items) }
-                    val dragBlock = dragId?.let { todoBlock(items, it) }.orEmpty()
-                    val checkable = todoCheckable(items)
-                    val placingTitle = placing?.takeIf { state.canEdit }
-                    val slots = remember(items, placingTitle != null) {
-                        if (placingTitle == null) emptyMap() else todoInsertSlots(items).associateBy { it.index }
+    Box(Modifier.fillMaxSize().imePadding()) {
+        // Draw the list normally, then a blurred copy clipped to the bar's
+        // pill, so the bar reads as frosted glass over the rows behind it.
+        Box(
+            Modifier.fillMaxSize().drawWithContent {
+                drawContent()
+                if (!showAddBar || !canBlur) return@drawWithContent
+                // Only the strip around the bar is captured/blurred; blurring the
+                // whole screen every scroll frame would cost more than it's worth.
+                val stripTop = (size.height - barBottom - barHeight - blurRadius).coerceAtLeast(0f)
+                val stripHeight = size.height - stripTop
+                if (size.width <= 0f || stripHeight <= 0f) return@drawWithContent
+                addLayer.topLeft = IntOffset(0, stripTop.roundToInt())
+                addLayer.record(
+                    density = this,
+                    layoutDirection = layoutDirection,
+                    size = IntSize(size.width.roundToInt(), stripHeight.roundToInt()),
+                ) {
+                    translate(top = -stripTop) {
+                        this@drawWithContent.drawContent()
                     }
-                    fun place(slot: TodoSlot) {
-                        val title = placingTitle ?: return
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        placing = null
-                        model.addAt(title, slot)
-                    }
-                    @Composable
-                    fun Slot(slot: TodoSlot) = PlaceSlot(
-                        depth = slot.parentId?.let { (depths[it] ?: 0) + 1 } ?: 0,
-                        onClick = { place(slot) },
-                    )
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = 8.dp,
-                            end = 4.dp,
-                            bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 88.dp,
+                }
+                val top = size.height - barBottom - barHeight
+                val pill = Path().apply {
+                    addRoundRect(
+                        RoundRect(
+                            Rect(barSide, top, size.width - barSide, size.height - barBottom),
+                            CornerRadius(barCorner),
                         ),
-                    ) {
+                    )
+                }
+                clipPath(pill) {
+                    addLayer.renderEffect = BlurEffect(blurRadius, blurRadius)
+                    drawLayer(addLayer)
+                    addLayer.renderEffect = null
+                }
+            },
+        ) {
+        Column(Modifier.fillMaxSize()) {
+            state.message?.let { message ->
+                Banner(message, MaterialTheme.colorScheme.error) {
+                    TextButton(onClick = model::clearMessage) { Text("Dismiss") }
+                }
+            }
+            if (state.offline) {
+                val since = state.cachedAt?.let { " · list from ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))}" }
+                Banner(
+                    text = if (day != null) "Offline$since. Read-only until Nextcloud is back." else "Can't reach Nextcloud.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    icon = { Icon(Icons.Filled.CloudOff, contentDescription = null) },
+                ) { TextButton(onClick = model::refresh) { Text("Retry") } }
+            } else if (placing != null && state.canEdit) {
+                Banner(
+                    "Tap where \u201c$placing\u201d goes",
+                    MaterialTheme.colorScheme.primary,
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                ) { TextButton(onClick = ::stopPlacing) { Text("Cancel") } }
+            } else if (day != null && !day.editable) {
+                Banner(
+                    if (day.future) "This day hasn't started yet." else "This day is read-only.",
+                    MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            PullToRefreshBox(
+                isRefreshing = state.refreshing,
+                onRefresh = model::pullToRefresh,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            ) {
+                when {
+                    day == null && state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    day == null -> Unit
+                    else -> {
+                        val items = preview ?: day.items
+                        val depths = remember(items) { todoDepths(items) }
+                        val dragBlock = dragId?.let { todoBlock(items, it) }.orEmpty()
+                        val checkable = todoCheckable(items)
+                        val placingTitle = placing?.takeIf { state.canEdit }
+                        val slots = remember(items, placingTitle != null) {
+                            if (placingTitle == null) emptyMap() else todoInsertSlots(items).associateBy { it.index }
+                        }
+                        fun place(slot: TodoSlot) {
+                            val title = placingTitle ?: return
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            placing = null
+                            model.addAt(title, slot)
+                        }
+                        @Composable
+                        fun Slot(slot: TodoSlot) = PlaceSlot(
+                            depth = slot.parentId?.let { (depths[it] ?: 0) + 1 } ?: 0,
+                            onClick = { place(slot) },
+                        )
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 8.dp,
+                                end = 4.dp,
+                                // Leave room under the last row for the floating bar.
+                                bottom = WindowInsets.navigationBars.asPaddingValues()
+                                    .calculateBottomPadding() + ADD_BAR_CLEARANCE,
+                            ),
+                        ) {
                         item(key = "header") {
                             Column(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
                                 val done = checkable.count { it.completed }
@@ -295,19 +392,6 @@ fun TodoTab(
                                     progress = { if (checkable.isEmpty()) 0f else done / checkable.size.toFloat() },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                if (state.canEdit) {
-                                    Spacer(Modifier.height(10.dp))
-                                    AddBox(
-                                        text = addText,
-                                        onTextChange = { addText = it },
-                                        onAdd = { title ->
-                                            focusManager.clearFocus()
-                                            draft = null
-                                            addText = ""
-                                            placing = title
-                                        },
-                                    )
-                                }
                             }
                         }
                         if (items.isEmpty()) {
@@ -420,7 +504,8 @@ fun TodoTab(
                     modifier = Modifier.align(Alignment.BottomCenter).padding(
                         start = 12.dp,
                         end = 12.dp,
-                        bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 12.dp,
+                        bottom = WindowInsets.navigationBars.asPaddingValues()
+                            .calculateBottomPadding() + ADD_BAR_CLEARANCE,
                     ),
                     action = { TextButton(onClick = model::undo) { Text("Undo") } },
                     dismissAction = {
@@ -428,6 +513,25 @@ fun TodoTab(
                     },
                 ) { Text(undo.message, maxLines = 2) }
             }
+        }
+        }
+        }
+        if (showAddBar) {
+            AddBox(
+                text = addText,
+                onTextChange = { addText = it },
+                onAdd = { title ->
+                    focusManager.clearFocus()
+                    draft = null
+                    addText = ""
+                    placing = title
+                },
+                onFocusChange = { addFocused = it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            )
         }
     }
 
@@ -528,7 +632,13 @@ private fun Banner(
 /** "Add a task": a soft rounded pill (no outline) that lights up in the accent
  *  colour when focused. Enter adds and the box stays focused for the next one. */
 @Composable
-private fun AddBox(text: String, onTextChange: (String) -> Unit, onAdd: (String) -> Unit) {
+private fun AddBox(
+    text: String,
+    onTextChange: (String) -> Unit,
+    onAdd: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    onFocusChange: (Boolean) -> Unit = {},
+) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val colors = MaterialTheme.colorScheme
@@ -540,7 +650,10 @@ private fun AddBox(text: String, onTextChange: (String) -> Unit, onAdd: (String)
     BasicTextField(
         value = text,
         onValueChange = { onTextChange(it.replace("\n", "")) },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .shadow(6.dp, shape, clip = false)
+            .onFocusChanged { onFocusChange(it.isFocused) },
         singleLine = true,
         interactionSource = interaction,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
@@ -552,7 +665,12 @@ private fun AddBox(text: String, onTextChange: (String) -> Unit, onAdd: (String)
                 Modifier.fillMaxWidth()
                     .height(48.dp)
                     .clip(shape)
-                    .background(if (focused) colors.primaryContainer.copy(alpha = 0.35f) else colors.surfaceContainerHigh)
+                    // Slightly translucent so rows keep showing as they scroll
+                    // underneath the floating bar.
+                    .background(
+                        if (focused) colors.primaryContainer.copy(alpha = 0.72f)
+                        else colors.surfaceContainerHigh.copy(alpha = 0.92f),
+                    )
                     .border(if (focused) 1.5.dp else 0.dp, if (focused) colors.primary else Color.Transparent, shape)
                     .padding(start = 14.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -802,7 +920,7 @@ private fun InlineField(
     TextField(
         value = value,
         onValueChange = { value = it.copy(text = it.text.replace("\n", "")) },
-        modifier = modifier.focusRequester(focus),
+        modifier = modifier,
         placeholder = placeholder?.let { { Text(it) } },
         singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -821,6 +939,9 @@ private fun InlineField(
 }
 
 private val INDENT = 28.dp
+
+/** Space the floating add bar occupies at the bottom of the list, including its margins. */
+private val ADD_BAR_CLEARANCE = 72.dp
 
 private val timeFormat: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
 private val dateTimeFormat: DateTimeFormatter = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT)
