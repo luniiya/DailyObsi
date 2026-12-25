@@ -45,12 +45,16 @@ fun separatorKind(title: String): SeparatorKind? = when (title.trim().lowercase(
 
 fun parseTodoDay(json: String): TodoDay {
     val root = JsonParser.parseString(json).asJsonObject
+    val items = requireNotNull(root.getAsJsonArray("items")).map { parseItem(it.asJsonObject) }
+    // LazyColumn keys and all mutation targets must be unambiguous.
+    val seen = HashSet<Long>()
+    require(items.all { it.id > 0 && seen.add(it.id) }) { "Invalid or duplicate task ID" }
     return TodoDay(
-        day = root.string("day").orEmpty(),
+        day = requireNotNull(root.string("day")),
         logicalToday = root.string("logicalToday").orEmpty(),
         editable = root.bool("editable"),
         future = root.bool("future"),
-        items = root.getAsJsonArray("items")?.map { parseItem(it.asJsonObject) }.orEmpty(),
+        items = items,
         version = root.string("version"),
         completeSubtasks = root.bool("completeSubtasks"),
     )
@@ -156,19 +160,30 @@ fun withCompleted(items: List<TodoItem>, id: Long, completed: Boolean, completeS
     return items.map { if (it.id in targets) it.copy(completed = completed) else it }
 }
 
-/** The full day order after swapping [id] with its previous (-1) or next (+1)
- *  sibling, a parent carrying its subtasks along -- the web UI's `moveItem`.
- *  Null when there's no sibling in that direction. */
-fun reorderedIds(items: List<TodoItem>, id: Long, delta: Int): List<Long>? {
+enum class TodoMove { UP, DOWN, BOTTOM }
+
+fun reorderedIds(items: List<TodoItem>, id: Long, delta: Int): List<Long>? =
+    when (delta) {
+        -1 -> reorderedIds(items, id, TodoMove.UP)
+        1 -> reorderedIds(items, id, TodoMove.DOWN)
+        else -> null
+    }
+
+/** Atrium stores flat positions. Move among siblings, then emit each entire subtree in order. */
+fun reorderedIds(items: List<TodoItem>, id: Long, move: TodoMove): List<Long>? {
     val item = items.firstOrNull { it.id == id } ?: return null
     val known = items.mapTo(HashSet()) { it.id }
     val childrenOf = LinkedHashMap<Long?, MutableList<Long>>()
     for (entry in items) childrenOf.getOrPut(parentKey(entry, known)) { mutableListOf() } += entry.id
     val siblings = childrenOf[parentKey(item, known)] ?: return null
     val from = siblings.indexOf(id)
-    val to = from + delta
-    if (from < 0 || to !in siblings.indices) return null
-    siblings[from] = siblings[to].also { siblings[to] = siblings[from] }
+    val to = when (move) {
+        TodoMove.UP -> from - 1
+        TodoMove.DOWN -> from + 1
+        TodoMove.BOTTOM -> siblings.lastIndex
+    }
+    if (from < 0 || from == to || to !in siblings.indices) return null
+    siblings.add(to, siblings.removeAt(from))
     val order = mutableListOf<Long>()
     val seen = mutableSetOf<Long>()
     fun walk(key: Long?) {
@@ -179,7 +194,8 @@ fun reorderedIds(items: List<TodoItem>, id: Long, delta: Int): List<Long>? {
         }
     }
     walk(null)
-    return order
+    // A disconnected parent cycle must never disappear from the list.
+    return order.takeIf { it.size == items.size }
 }
 
 /** The sibling [delta] steps away from [id] (same parent), or null at either end. */
@@ -269,41 +285,7 @@ fun withInserted(items: List<TodoItem>, slot: TodoSlot, added: TodoItem): List<T
     return items.take(at) + added.copy(parentId = slot.parentId) + items.drop(at)
 }
 
-/**
- * The row "Make subtask" puts [id] under: the top-level row right above it, the web UI's
- * `newParentFor`. Only quick items and tasks change parent (routines and events keep their
- * template or calendar nesting), an item with subtasks stays top level, a divider above
- * stops it, and a task only goes under a task (its nesting lives in Tasks).
- */
-fun todoNewParent(items: List<TodoItem>, id: Long): TodoItem? {
-    val known = items.mapTo(HashSet()) { it.id }
-    val item = items.firstOrNull { it.id == id } ?: return null
-    if (parentKey(item, known) != null || separatorKind(item.title) != null) return null
-    if (item.source != TodoSource.QUICK && item.source != TodoSource.TASK) return null
-    if (items.any { parentKey(it, known) == id }) return null
-    val topLevel = items.filter { parentKey(it, known) == null }
-    val above = topLevel.getOrNull(topLevel.indexOfFirst { it.id == id } - 1) ?: return null
-    if (separatorKind(above.title) != null) return null
-    if (item.source == TodoSource.TASK && above.source != TodoSource.TASK) return null
-    return above
-}
-
-fun canMoveOut(item: TodoItem): Boolean =
-    item.parentId != null && (item.source == TodoSource.QUICK || item.source == TodoSource.TASK)
-
-/** [items] after `PUT /api/items/{id}/parent`, the server's way: [id] goes after the last
- *  subtask of [parentId], or (null) right after the block of the parent it leaves. */
-fun withParent(items: List<TodoItem>, id: Long, parentId: Long?): List<TodoItem> {
-    val item = items.firstOrNull { it.id == id } ?: return items
-    val anchor = parentId ?: item.parentId ?: return items
-    val rest = items.filter { it.id != id }
-    val block = todoBlock(rest, anchor)
-    val at = rest.indexOfLast { it.id in block } + 1
-    if (at == 0) return items
-    return rest.take(at) + item.copy(parentId = parentId) + rest.drop(at)
-}
-
-/** Checklists are one level deep (the server re-parents deeper ones anyway). */
+/** Checklists are one level deep. */
 fun canAddSubtask(item: TodoItem): Boolean =
     item.parentId == null && separatorKind(item.title) == null
 
@@ -323,3 +305,36 @@ fun todoRetryDate(requested: String, response: TodoDay, viewingToday: Boolean): 
     if (viewingToday && response.future && response.logicalToday.isNotEmpty() &&
         response.logicalToday != requested
     ) response.logicalToday else null
+
+/** Apply writes in submission order. A failed write is removed even if the next GET fails. */
+internal class TodoEdits(private var confirmed: List<TodoItem>) {
+    private val pending = ArrayDeque<(List<TodoItem>) -> List<TodoItem>>()
+    val items get() = pending.fold(confirmed) { rows, edit -> edit(rows) }
+
+    fun enqueue(edit: (List<TodoItem>) -> List<TodoItem>) {
+        pending.addLast(edit)
+    }
+
+    fun finish(success: Boolean) {
+        val edit = pending.removeFirst()
+        if (success) confirmed = edit(confirmed)
+    }
+
+    fun accepts(order: List<Long>): Boolean =
+        order.size == confirmed.size && order.all { it > 0 } &&
+            order.toSet() == confirmed.mapTo(HashSet()) { it.id }
+}
+
+/** A login page or an error in a successful HTTP response must not confirm an edit. */
+internal fun checkTodoAnswer(body: String, field: String = "ok") {
+    serverErrorMessage(body)?.let { throw TodoException(it, reachedServer = true) }
+    val valid = runCatching {
+        val answer = JsonParser.parseString(body).asJsonObject
+        when (field) {
+            "ok" -> answer.bool(field)
+            "trash", "id" -> (answer.long(field) ?: 0) > 0
+            else -> false
+        }
+    }.getOrDefault(false)
+    if (!valid) throw TodoException("Unexpected response from Atrium", reachedServer = true)
+}

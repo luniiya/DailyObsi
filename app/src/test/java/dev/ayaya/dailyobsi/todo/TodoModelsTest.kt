@@ -228,34 +228,65 @@ class TodoModelsTest {
     }
 
     @Test
-    fun `make subtask goes under the top-level row above, within the server's rules`() {
-        // 1, 2 (with 3, 4 under it), 5
-        assertNull(todoNewParent(items, 1)) // first row
-        assertNull(todoNewParent(items, 2)) // has subtasks
-        assertNull(todoNewParent(items, 3)) // already a subtask
-        assertEquals(2L, todoNewParent(items, 5)?.id)
-        val mixed = listOf(
-            item(1), item(2, source = TodoSource.TASK), item(3, source = TodoSource.TASK),
-            item(4, title = "---"), item(5), item(6, source = TodoSource.ROUTINE), item(7),
-        )
-        assertNull(todoNewParent(mixed, 2)) // a task doesn't go under a quick item
-        assertEquals(2L, todoNewParent(mixed, 3)?.id)
-        assertNull(todoNewParent(mixed, 5)) // a divider above stops it
-        assertNull(todoNewParent(mixed, 6)) // routines keep the template's nesting
-        assertEquals(6L, todoNewParent(mixed, 7)?.id) // but a quick item can go under one
-        assertTrue(canMoveOut(item(3, parent = 2)))
-        assertFalse(canMoveOut(item(3, parent = 2, source = TodoSource.ROUTINE)))
-        assertFalse(canMoveOut(item(1)))
+    fun `bottom moves one whole block and preserves other siblings`() {
+        val rows = items + item(6, 5) + item(7)
+        assertEquals(listOf(2L, 3, 4, 5, 6, 7, 1), reorderedIds(rows, 1, TodoMove.BOTTOM))
+        assertEquals(listOf(1L, 5, 6, 7, 2, 3, 4), reorderedIds(rows, 2, TodoMove.BOTTOM))
+        assertNull(reorderedIds(rows, 7, TodoMove.BOTTOM))
     }
 
     @Test
-    fun `changing a parent moves the row where the server puts it`() {
-        val under = withParent(items, 5, 2)
-        assertEquals(listOf(1L, 2, 3, 4, 5), under.map { it.id })
-        assertEquals(2L, under.last().parentId)
-        val out = withParent(items, 3, null)
-        assertEquals(listOf(1L, 2, 4, 3, 5), out.map { it.id })
-        assertNull(out[3].parentId)
-        assertEquals(listOf(1L, 2, 3, 4, 5), withParent(items, 1, null).map { it.id })
+    fun `bottom stays inside the parent and skips a last subtask`() {
+        val rows = items.dropLast(1) + item(6, 2) + item(5)
+        assertEquals(listOf(1L, 2, 4, 6, 3, 5), reorderedIds(rows, 3, TodoMove.BOTTOM))
+        assertNull(reorderedIds(rows, 6, TodoMove.BOTTOM))
+    }
+
+    @Test
+    fun `missing parents act as roots and cycles cannot drop rows`() {
+        assertEquals(listOf(2L, 1), reorderedIds(listOf(item(1, 99), item(2)), 1, TodoMove.BOTTOM))
+        assertNull(reorderedIds(items + item(8, 9) + item(9, 8), 1, TodoMove.BOTTOM))
+    }
+
+    @Test
+    fun `failed removal restores children and preserves successful ticks without refresh`() {
+        val queue = TodoEdits(items)
+        queue.enqueue { withCompleted(it, 1, true, false) }
+        queue.enqueue { rows -> rows.filterNot { it.id in todoBlock(items, 2) } }
+        queue.enqueue { withCompleted(it, 5, true, false) }
+        queue.finish(true)
+        queue.finish(false)
+        assertEquals(items.map { it.id }, queue.items.map { it.id })
+        assertFalse(queue.accepts(listOf(5, 1)))
+        queue.finish(false)
+        assertEquals(withCompleted(items, 1, true, false), queue.items)
+    }
+
+    @Test
+    fun `failed cascade and reorder roll back even when offline`() {
+        val queue = TodoEdits(items)
+        queue.enqueue { withCompleted(it, 2, true, true) }
+        queue.enqueue { inOrder(it, reorderedIds(it, 2, TodoMove.BOTTOM)!!) }
+        queue.finish(false)
+        assertTrue(queue.items.none { it.completed })
+        queue.finish(false)
+        assertEquals(items, queue.items)
+    }
+
+    @Test
+    fun `error bodies and invalid acknowledgments cannot silently succeed`() {
+        checkTodoAnswer("""{"ok":true}""")
+        checkTodoAnswer("""{"trash":42}""", "trash")
+        for (body in listOf("""{"error":"Task missing"}""", """{"ok":false}""", "<html>", "")) {
+            assertTrue(runCatching { checkTodoAnswer(body) }.exceptionOrNull() is TodoException)
+        }
+        assertTrue(runCatching { parseTodoDay("""{"error":"Task missing"}""") }.isFailure)
+    }
+
+    @Test
+    fun `invalid or duplicate keys cannot replace the last usable day`() {
+        for (rows in listOf("""{"id":0}""", """{"id":7},{"id":7}""")) {
+            assertTrue(runCatching { parseTodoDay("""{"day":"d","items":[$rows]}""") }.isFailure)
+        }
     }
 }

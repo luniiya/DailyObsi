@@ -49,7 +49,9 @@ class NextcloudTodoClient(context: Context) {
         apiAccount = null
     }
 
-    suspend fun day(date: String): String = request("GET", "/api/day/$date")
+    suspend fun day(date: String): String = request("GET", "/api/day/$date").also { body ->
+        serverErrorMessage(body)?.let { throw TodoException(it, reachedServer = true) }
+    }
 
     /** [requested]'s raw JSON and parsed day. When [viewingToday], follows the
      *  board's rollover to the server's logical today (see [todoRetryDate]).
@@ -68,11 +70,11 @@ class NextcloudTodoClient(context: Context) {
     suspend fun dayVersion(date: String): String? = parseDayVersion(request("GET", "/api/day/$date/version"))
 
     suspend fun complete(id: Long, completed: Boolean) {
-        request("PUT", "/api/items/$id/complete", mapOf("completed" to completed))
+        checkTodoAnswer(request("PUT", "/api/items/$id/complete", mapOf("completed" to completed)))
     }
 
     suspend fun reorder(date: String, ids: List<Long>) {
-        request("PUT", "/api/day/$date/order", mapOf("ids" to ids))
+        checkTodoAnswer(request("PUT", "/api/day/$date/order", mapOf("ids" to ids)))
     }
 
     /** [afterId] inserts right after that item (its sibling); [parentId] adds a subtask. Returns the new id. */
@@ -83,43 +85,44 @@ class NextcloudTodoClient(context: Context) {
             afterId?.let { put("afterId", it) }
         }
         val answer = request("POST", "/api/day/$date/quick", body)
+        checkTodoAnswer(answer, "id")
         return createdId(answer) ?: throw TodoException("Nextcloud didn't return the new item", reachedServer = true)
     }
 
     suspend fun rename(id: Long, title: String) {
-        request("PUT", "/api/items/$id", mapOf("title" to title))
+        checkTodoAnswer(request("PUT", "/api/items/$id", mapOf("title" to title)))
     }
 
     /** Deletes a quick item, or trashes a task (and its subtasks) in Tasks too. Returns the undo id. */
-    suspend fun delete(id: Long): Long? = trashId(request("DELETE", "/api/items/$id"))
-
-    /** Makes [id] a subtask of [parentId], or (null) a top-level item again; a task's parent changes in Tasks too. */
-    suspend fun setParent(id: Long, parentId: Long?) {
-        request("PUT", "/api/items/$id/parent", mapOf("parentId" to parentId))
-    }
+    suspend fun delete(id: Long): Long? = trashId(
+        request("DELETE", "/api/items/$id").also { checkTodoAnswer(it, "trash") },
+    )
 
     /** Takes one of today's items off the list for [days] days (1 = tomorrow); a task moves in
      *  Tasks too. Returns the undo id and the day it comes back. */
     suspend fun postpone(id: Long, days: Int): Pair<Long?, String?> {
         val answer = request("POST", "/api/items/$id/postpone", mapOf("days" to days))
+        checkTodoAnswer(answer, "trash")
         return trashId(answer) to postponedUntil(answer)
     }
 
     /** Undo a delete or postpone: back where it was (or to today if its day is closed by now). */
     suspend fun restore(trash: Long) {
-        request("POST", "/api/trash/$trash/restore", mapOf("today" to false))
+        checkTodoAnswer(request("POST", "/api/trash/$trash/restore", mapOf("today" to false)))
     }
 
     private suspend fun request(method: String, path: String, body: Any? = null): String =
         withContext(Dispatchers.IO) {
-            val api = api() ?: throw TodoException("Nextcloud isn't connected", reachedServer = false)
-            val request = NextcloudRequest.Builder()
-                .setMethod(method)
-                .setUrl("$BASE$path")
-                .apply { if (body != null) setRequestBody(gson.toJson(body)) }
-                .build()
             try {
+                val api = api() ?: throw TodoException("Nextcloud isn't connected", reachedServer = false)
+                val request = NextcloudRequest.Builder()
+                    .setMethod(method)
+                    .setUrl("$BASE$path")
+                    .apply { if (body != null) setRequestBody(gson.toJson(body)) }
+                    .build()
                 api.performNetworkRequestV2(request).body.use { it.readBytes().decodeToString() }
+            } catch (error: TodoException) {
+                throw error
             } catch (error: NextcloudHttpRequestFailedException) {
                 // The Files app passes the response body along as the cause's message.
                 val message = serverErrorMessage(error.cause?.message)

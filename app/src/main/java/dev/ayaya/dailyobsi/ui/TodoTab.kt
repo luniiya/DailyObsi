@@ -36,11 +36,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.ui.platform.LocalFocusManager
 import dev.ayaya.dailyobsi.todo.TodoSlot
-import dev.ayaya.dailyobsi.todo.canMoveOut
 import dev.ayaya.dailyobsi.todo.canPostpone
-import dev.ayaya.dailyobsi.todo.todoNewParent
-import androidx.compose.material.icons.automirrored.filled.FormatIndentDecrease
-import androidx.compose.material.icons.automirrored.filled.FormatIndentIncrease
 import dev.ayaya.dailyobsi.todo.postponeDays
 import dev.ayaya.dailyobsi.todo.todoInsertSlots
 import java.time.LocalDate
@@ -73,6 +69,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
@@ -128,6 +125,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import dev.ayaya.dailyobsi.todo.SeparatorKind
+import dev.ayaya.dailyobsi.todo.TodoMove
 import dev.ayaya.dailyobsi.todo.TodoItem
 import dev.ayaya.dailyobsi.todo.TodoSource
 import dev.ayaya.dailyobsi.todo.canAddSubtask
@@ -160,6 +158,13 @@ fun TodoTab(
     isActive: Boolean = true,
 ) {
     val day = state.day
+    // Keep hidden rows in the server order and cache. Explicit refresh restores visibility.
+    var hidden by remember(state.accountName, day?.day) { mutableStateOf(emptySet<Long>()) }
+    fun refresh() {
+        hidden = emptySet()
+        model.clearMessage()
+        model.pullToRefresh()
+    }
     var draft by remember(state.requestedDate) { mutableStateOf<Draft?>(null) }
     // "Add a task" doesn't add straight away: [placing] is the typed title while the
     // list shows a gap between every two rows, and tapping one puts it there.
@@ -317,7 +322,22 @@ fun TodoTab(
         Column(Modifier.fillMaxSize()) {
             state.message?.let { message ->
                 Banner(message, MaterialTheme.colorScheme.error) {
-                    TextButton(onClick = model::clearMessage) { Text("Dismiss") }
+                    Column {
+                        TextButton(onClick = ::refresh) { Text("Refresh") }
+                        val failed = state.failedTask
+                        if (failed != null && day != null && day.items.any { it.id == failed }) {
+                            TextButton(onClick = {
+                                hidden = hidden + todoBlock(day.items, failed)
+                                model.clearMessage()
+                            }) { Text("Hide until refresh") }
+                        }
+                        TextButton(onClick = model::clearMessage) { Text("Dismiss") }
+                    }
+                }
+            }
+            if (hidden.isNotEmpty()) {
+                Banner("Tasks hidden on this device only.", MaterialTheme.colorScheme.onSurfaceVariant) {
+                    TextButton(onClick = { hidden = emptySet() }) { Text("Show") }
                 }
             }
             if (state.offline) {
@@ -342,7 +362,7 @@ fun TodoTab(
 
             PullToRefreshBox(
                 isRefreshing = state.refreshing,
-                onRefresh = model::pullToRefresh,
+                onRefresh = ::refresh,
                 modifier = Modifier.fillMaxWidth().weight(1f),
             ) {
                 when {
@@ -352,7 +372,7 @@ fun TodoTab(
                         val items = preview ?: day.items
                         val depths = remember(items) { todoDepths(items) }
                         val dragBlock = dragId?.let { todoBlock(items, it) }.orEmpty()
-                        val checkable = todoCheckable(items)
+                        val checkable = todoCheckable(items).filterNot { it.id in hidden }
                         val placingTitle = placing?.takeIf { state.canEdit }
                         val slots = remember(items, placingTitle != null) {
                             if (placingTitle == null) emptyMap() else todoInsertSlots(items).associateBy { it.index }
@@ -409,6 +429,7 @@ fun TodoTab(
                             }
                         }
                         itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
+                            if (item.id in hidden) return@itemsIndexed
                             val depth = depths[item.id] ?: 0
                             // Rows wait while a new item is being placed, and one only on screen
                             // (not saved yet, negative id) can't be acted on.
@@ -458,7 +479,6 @@ fun TodoTab(
                                     subtitle = subtitle(item, items),
                                     canEdit = rowCanEdit,
                                     canPostpone = canPostpone(item, day),
-                                    newParent = todoNewParent(items, item.id),
                                     renaming = rowDraft?.kind == Draft.Kind.RENAME,
                                     canMoveUp = reorderedIds(items, item.id, -1) != null,
                                     canMoveDown = reorderedIds(items, item.id, 1) != null,
@@ -472,7 +492,6 @@ fun TodoTab(
                                     onAddSubtask = { draft = Draft(Draft.Kind.SUBTASK, item.id) },
                                     onMove = { delta -> model.move(item, delta) },
                                     onPostpone = { postponing = item },
-                                    onSetParent = { parent -> model.setParent(item, parent) },
                                     onDelete = {
                                         if (item.source == TodoSource.TASK) confirmDelete = item else model.delete(item)
                                     },
@@ -704,7 +723,6 @@ private fun TodoRow(
     subtitle: String,
     canEdit: Boolean,
     canPostpone: Boolean,
-    newParent: TodoItem?,
     renaming: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -713,9 +731,8 @@ private fun TodoRow(
     onRename: (title: String, continueBelow: Boolean) -> Unit,
     onCancel: () -> Unit,
     onAddSubtask: () -> Unit,
-    onMove: (Int) -> Unit,
+    onMove: (TodoMove) -> Unit,
     onPostpone: () -> Unit,
-    onSetParent: (TodoItem?) -> Unit,
     onDelete: () -> Unit,
 ) {
     val separator = separatorKind(item.title)
@@ -740,8 +757,6 @@ private fun TodoRow(
                         onMove = onMove,
                         canPostpone = canPostpone,
                         onPostpone = onPostpone,
-                        newParent = newParent,
-                        onSetParent = onSetParent,
                         onDelete = onDelete,
                     )
                 }
@@ -799,8 +814,6 @@ private fun TodoRow(
                 onMove = onMove,
                 canPostpone = canPostpone,
                 onPostpone = onPostpone,
-                newParent = newParent,
-                onSetParent = onSetParent,
                 onDelete = onDelete,
             )
         } else {
@@ -816,11 +829,9 @@ private fun RowMenu(
     canMoveDown: Boolean,
     onRename: () -> Unit,
     onAddSubtask: () -> Unit,
-    onMove: (Int) -> Unit,
+    onMove: (TodoMove) -> Unit,
     canPostpone: Boolean,
     onPostpone: () -> Unit,
-    newParent: TodoItem?,
-    onSetParent: (TodoItem?) -> Unit,
     onDelete: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -843,31 +854,23 @@ private fun RowMenu(
                     onClick = { open = false; onAddSubtask() },
                 )
             }
-            if (newParent != null) {
-                DropdownMenuItem(
-                    text = { Text("Make subtask") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatIndentIncrease, null) },
-                    onClick = { open = false; onSetParent(newParent) },
-                )
-            }
-            if (canMoveOut(item)) {
-                DropdownMenuItem(
-                    text = { Text("Move out of subtask") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatIndentDecrease, null) },
-                    onClick = { open = false; onSetParent(null) },
-                )
-            }
             DropdownMenuItem(
                 text = { Text("Move up") },
                 leadingIcon = { Icon(Icons.Filled.ArrowUpward, null) },
                 enabled = canMoveUp,
-                onClick = { open = false; onMove(-1) },
+                onClick = { open = false; onMove(TodoMove.UP) },
             )
             DropdownMenuItem(
                 text = { Text("Move down") },
                 leadingIcon = { Icon(Icons.Filled.ArrowDownward, null) },
                 enabled = canMoveDown,
-                onClick = { open = false; onMove(1) },
+                onClick = { open = false; onMove(TodoMove.DOWN) },
+            )
+            DropdownMenuItem(
+                text = { Text("Move to bottom") },
+                leadingIcon = { Icon(Icons.Filled.VerticalAlignBottom, null) },
+                enabled = canMoveDown,
+                onClick = { open = false; onMove(TodoMove.BOTTOM) },
             )
             if (canPostpone) {
                 DropdownMenuItem(

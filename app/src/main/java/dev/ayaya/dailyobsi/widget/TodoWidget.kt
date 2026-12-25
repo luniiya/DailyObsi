@@ -188,10 +188,13 @@ class TodoWidgetToggleAction : ActionCallback {
         val id = parameters[ITEM_ID_KEY] ?: return
         val completed = parameters[COMPLETED_KEY] ?: return
         pendingTicks[id] = completed
-        refreshTodoWidgets(context)
-        syncTodoWidget(context) { client -> client.complete(id, completed) }
-        pendingTicks.remove(id)
-        refreshTodoWidgets(context)
+        try {
+            refreshTodoWidgets(context)
+            syncTodoWidget(context) { client -> client.complete(id, completed) }
+        } finally {
+            pendingTicks.remove(id, completed)
+            refreshTodoWidgets(context)
+        }
     }
 }
 
@@ -217,22 +220,29 @@ private suspend fun syncTodoWidget(
     }
     syncLock.withLock {
         val client = NextcloudTodoClient(context)
+        var failure: String? = null
         try {
             withTimeout(SYNC_TIMEOUT_MS) {
-                write?.invoke(client)
+                try {
+                    write?.invoke(client)
+                } catch (error: TodoException) {
+                    failure = "Update failed. Tap ↻ to refresh. ${error.message}"
+                    if (!error.reachedServer) throw error
+                    // A missing task may have gone away. Fetch the authoritative list.
+                }
                 val today = LocalDate.now().toString()
                 val (json, _) = client.dayFollowingRollover(today, viewingToday = true)
                 withContext(Dispatchers.IO) { TodoCache.forApp(context).store(today, json) }
             }
-            widgetError = null
+            widgetError = failure
         } catch (error: TimeoutCancellationException) {
-            widgetError = if (write != null) "Nextcloud didn't answer" else null
+            widgetError = failure ?: if (write != null) "No answer. Tap ↻ to refresh." else null
         } catch (error: CancellationException) {
             throw error
         } catch (error: TodoException) {
-            widgetError = if (error.reachedServer || write != null) error.message else null
+            widgetError = failure ?: if (error.reachedServer || write != null) error.message else null
         } catch (error: RuntimeException) {
-            widgetError = "Unexpected answer from Nextcloud"
+            widgetError = failure ?: "Unexpected answer. Tap ↻ to refresh."
         } finally {
             client.close()
         }

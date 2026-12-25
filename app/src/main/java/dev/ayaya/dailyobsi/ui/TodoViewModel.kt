@@ -7,7 +7,9 @@ import com.nextcloud.android.sso.model.SingleSignOnAccount
 import dev.ayaya.dailyobsi.todo.NextcloudTodoClient
 import dev.ayaya.dailyobsi.todo.TodoCache
 import dev.ayaya.dailyobsi.todo.TodoDay
+import dev.ayaya.dailyobsi.todo.TodoEdits
 import dev.ayaya.dailyobsi.todo.TodoException
+import dev.ayaya.dailyobsi.todo.TodoMove
 import dev.ayaya.dailyobsi.todo.TodoItem
 import dev.ayaya.dailyobsi.todo.TodoSlot
 import dev.ayaya.dailyobsi.todo.TodoSource
@@ -18,7 +20,6 @@ import dev.ayaya.dailyobsi.todo.todoBlock
 import dev.ayaya.dailyobsi.todo.todoNeedsReload
 import dev.ayaya.dailyobsi.todo.withCompleted
 import dev.ayaya.dailyobsi.todo.withInserted
-import dev.ayaya.dailyobsi.todo.withParent
 import dev.ayaya.dailyobsi.widget.refreshTodoWidgets
 import dev.ayaya.dailyobsi.widget.scheduleTodoWidgetSync
 import java.time.LocalDate
@@ -50,6 +51,7 @@ data class TodoUiState(
     val offline: Boolean = false,
     val cachedAt: Long? = null,
     val message: String? = null,
+    val failedTask: Long? = null,
     /** The last delete or postpone, offered for a few seconds so it can be undone. */
     val undo: TodoUndo? = null,
 ) {
@@ -71,6 +73,7 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
     private val cache = TodoCache.forApp(application)
     private val writeLock = Mutex()
     private var pendingWrites = 0
+    private var edits: TodoEdits? = null
     private var dragging = false
     private var viewingToday = true
     private var loadJob: Job? = null
@@ -94,7 +97,7 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
             // Show the cached copy right away while the real one loads.
             val cached = cache.load(key)?.let { entry -> runCatching { parseTodoDay(entry.json) }.getOrNull() }
             mutableState.update {
-                it.copy(requestedDate = key, day = cached, fresh = false, offline = false, message = null, undo = null)
+                it.copy(requestedDate = key, day = cached, fresh = false, offline = false, message = null, failedTask = null, undo = null)
             }
         }
         reload(silent = false)
@@ -147,9 +150,9 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearMessage() = mutableState.update { it.copy(message = null) }
+    fun clearMessage() = mutableState.update { it.copy(message = null, failedTask = null) }
 
-    fun showMessage(message: String) = mutableState.update { it.copy(message = message) }
+    fun showMessage(message: String) = mutableState.update { it.copy(message = message, failedTask = null) }
 
     fun onConnected(account: SingleSignOnAccount) {
         client.connect(account)
@@ -164,12 +167,12 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
         mutableState.update { TodoUiState() }
     }
 
-    fun toggle(item: TodoItem) = write(
-        optimistic = { items ->
-            val cascade = mutableState.value.day?.completeSubtasks == true
+    fun toggle(item: TodoItem) {
+        val cascade = mutableState.value.day?.completeSubtasks == true
+        write("Update “${item.title.take(48)}”", item, optimistic = { items ->
             withCompleted(items, item.id, !item.completed, cascade)
-        },
-    ) { client.complete(item.id, !item.completed) }
+        }) { client.complete(item.id, !item.completed) }
+    }
 
     /** The "Add a task" box, once a gap is picked: the new item goes exactly there. */
     fun addAt(title: String, slot: TodoSlot) {
@@ -189,23 +192,18 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
     fun rename(item: TodoItem, title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || trimmed == item.title) return
-        write(optimistic = { items -> items.map { if (it.id == item.id) it.copy(title = trimmed) else it } }) {
+        write("Rename", item, optimistic = { items -> items.map { if (it.id == item.id) it.copy(title = trimmed) else it } }) {
             client.rename(item.id, trimmed)
         }
     }
 
-    /** [parent] null makes it top level again. */
-    fun setParent(item: TodoItem, parent: TodoItem?) = write(
-        optimistic = { withParent(it, item.id, parent?.id) },
-    ) { client.setParent(item.id, parent?.id) }
-
     /** A task is trashed in Tasks too (with its subtasks); either way it can be undone for a moment. */
-    fun delete(item: TodoItem) = removeBlock(item) {
+    fun delete(item: TodoItem) = removeBlock(item, "Delete") {
         client.delete(item.id)?.let { TodoUndo(it, "Deleted \u201c${item.title}\u201d") }
     }
 
     /** Off today's list for [days] days; it's placed on that day when the day starts. */
-    fun postpone(item: TodoItem, days: Int) = removeBlock(item) {
+    fun postpone(item: TodoItem, days: Int) = removeBlock(item, "Postpone") {
         val (trash, due) = client.postpone(item.id, days)
         trash?.let { TodoUndo(it, "\u201c${item.title}\u201d comes back ${returnLabel(due, days)}") }
     }
@@ -222,10 +220,10 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** [item] and its subtasks leave the list at once; [call] answers with what Undo would restore. */
-    private fun removeBlock(item: TodoItem, call: suspend () -> TodoUndo?) {
+    private fun removeBlock(item: TodoItem, action: String, call: suspend () -> TodoUndo?) {
         val items = mutableState.value.day?.items ?: return
         val block = todoBlock(items, item.id)
-        write(optimistic = { list -> list.filter { it.id !in block } }) {
+        write("$action “${item.title.take(48)}”", item, optimistic = { list -> list.filter { it.id !in block } }) {
             call()?.let(::offerUndo)
         }
     }
@@ -239,16 +237,21 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun move(item: TodoItem, delta: Int) {
+    fun move(item: TodoItem, move: TodoMove) {
         val items = mutableState.value.day?.items ?: return
-        reorderedIds(items, item.id, delta)?.let(::reorder)
+        reorderedIds(items, item.id, move)?.let(::reorder)
     }
 
     /** Save a whole new order at once (the end of a drag); one request however far it moved. */
     fun reorder(order: List<Long>) {
         val items = mutableState.value.day?.items ?: return
         if (order == items.map { it.id }) return
-        write(optimistic = { inOrder(it, order) }) { date -> client.reorder(date, order) }
+        write("Reorder", optimistic = { rows ->
+            if (rows.map { it.id }.toSet() == order.toSet()) inOrder(rows, order) else rows
+        }) { date ->
+            if (edits?.accepts(order) != true) throw TodoException("The list changed. Refresh and retry.", true)
+            client.reorder(date, order)
+        }
     }
 
     /** While a row is being dragged, polling would reshuffle the list under the finger. */
@@ -257,33 +260,55 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun write(
-        optimistic: ((List<TodoItem>) -> List<TodoItem>)? = null,
+        action: String = "Save",
+        target: TodoItem? = null,
+        optimistic: (List<TodoItem>) -> List<TodoItem> = { it },
         call: suspend (date: String) -> Unit,
     ) {
         val current = mutableState.value
         val day = current.day ?: return
         if (!current.canEdit) return
-        if (optimistic != null) {
-            mutableState.update { it.copy(day = day.copy(items = optimistic(day.items))) }
-        }
+        loadJob?.cancel()
+        val queue = edits ?: TodoEdits(day.items).also { edits = it }
+        queue.enqueue(optimistic)
+        mutableState.update { it.copy(day = day.copy(items = queue.items), loading = false) }
         pendingWrites++
         viewModelScope.launch {
-            val failed = writeLock.withLock {
-                try {
+            writeLock.withLock {
+                val failure = try {
+                    if (current.accountName != client.accountName) throw TodoException("Account changed", false)
                     call(day.day)
                     null
-                } catch (error: TodoException) {
-                    error
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    "$action failed. ${error.message?.take(160) ?: "Refresh and retry."}"
+                }
+                queue.finish(failure == null)
+                pendingWrites--
+                if (current.accountName == client.accountName) {
+                    mutableState.update {
+                        val shown = if (it.day?.day == day.day && it.fresh) {
+                            it.day.copy(items = queue.items, version = null)
+                        } else it.day
+                        if (failure == null) it.copy(day = shown)
+                        else it.copy(
+                            day = shown,
+                            message = failure,
+                            failedTask = target?.takeIf { row -> row.source == TodoSource.TASK }?.id,
+                        )
+                    }
+                }
+                if (pendingWrites == 0) {
+                    edits = null
+                    reload(silent = true)
                 }
             }
-            pendingWrites--
-            failed?.let { error -> mutableState.update { it.copy(message = error.message) } }
-            // Once the burst is done, the server's version wins (ordering, rollover, task write-back).
-            if (pendingWrites == 0) reload(silent = true)
         }
     }
 
     private fun reload(silent: Boolean) {
+        if (pendingWrites > 0) return
         val key = mutableState.value.requestedDate ?: return
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -302,17 +327,17 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (error: TodoException) {
                 if (error.reachedServer) {
-                    mutableState.update { it.copy(loading = false, message = error.message) }
+                    mutableState.update { it.copy(loading = false, fresh = false, message = it.message ?: error.message) }
                 } else {
                     val cached = withContext(Dispatchers.IO) { cache.load(key) }
                     mutableState.update {
                         it.copy(
-                            day = cached?.let { entry -> runCatching { parseTodoDay(entry.json) }.getOrNull() },
+                            day = it.day ?: cached?.let { entry -> runCatching { parseTodoDay(entry.json) }.getOrNull() },
                             fresh = false,
                             offline = true,
                             cachedAt = cached?.fetchedAtMillis,
                             loading = false,
-                            message = if (cached == null) error.message else null,
+                            message = it.message ?: if (cached == null) error.message else null,
                         )
                     }
                 }
@@ -321,7 +346,7 @@ class TodoViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: RuntimeException) {
                 // Malformed JSON (e.g. a login page instead of the API) must not crash the app.
                 mutableState.update {
-                    it.copy(loading = false, message = "Unexpected answer from Nextcloud: ${error.message}")
+                    it.copy(loading = false, fresh = false, message = it.message ?: "Unexpected answer from Nextcloud. Refresh or reconnect.")
                 }
             }
         }

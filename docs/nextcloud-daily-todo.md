@@ -64,6 +64,7 @@ HTTP 400 `{ "error": "message" }`: show that message.
 | Call | Route | Body |
 |---|---|---|
 | day | `GET /api/day/{YYYY-MM-DD}` | |
+| day version | `GET /api/day/{date}/version` | → `{ "version" }` |
 | month summary | `GET /api/summary/{YYYY-MM}` | |
 | tick | `PUT /api/items/{id}/complete` | `{ "completed": true }` |
 | reorder day | `PUT /api/day/{date}/order` | `{ "ids": [..all ids in order..] }` |
@@ -262,26 +263,21 @@ delete, a task editor, stats, overdue). The phone now does these three:
 Not done on the phone: the Postponed page / restore-to-today, the task editor
 (`/api/items/{id}/task`), the overdue nudge, stats, shared lists.
 
-## Re-parenting: "Make subtask" / "Move out of subtask" (2026-10-20)
+## Atrium compatibility (2026-12-25)
 
-The user wanted to turn an item into a subtask and back. The plugin had no route for it
-(`reorder` only sets positions). With the user's go-ahead, Claude wrote the plugin change too,
-as a patch prepared from a copy (the plugin otherwise stays read-only from this repo).
+The Android client uses the signed-in user's board. It omits the optional
+`owner` on day, version, order and quick creation. Summary and shared lists
+are web features. Atrium returns HTTP 200 on success and HTTP 400 with
+`error` for controller failures. Tick, reorder, rename and restore return
+`{"ok":true}`. Other HTTP failures may come from Nextcloud or its proxy.
 
-**Plugin** (`PUT /api/items/{id}/parent`, `{ "parentId": 42 }` or `null`; `BoardService::setParent`):
-- One level deep: the new parent is a top-level, non-divider row of the same day; an item
-  with subtasks can't become one; dividers can't be subtasks.
-- Quick items: only `parent_id` changes, and they can go under anything (task, routine, event).
-- Tasks: the nesting lives in Tasks, because `reconcile` re-syncs `parent_id` from RELATED-TO.
-  So a task only goes under a task of the same list, and `RELATED-TO;RELTYPE=PARENT` is
-  written first (`CalDavAdapter::setTaskParent` / `withParent`; other RELATED-TO links stay).
-- Routines and events are refused (template or calendar nesting).
-- Position: after the new parent's last subtask, or right after the old parent's block.
-- No Activity event: like reorders, it isn't "worth a line in a stream".
-- Web: "Make subtask" (under the top-level row above) / "Move out of subtask" in the row menu.
-- Tests: `tests/run-reparent.php` (real DB + DAV fixtures, rolled back), 4 vitest cases.
+The deployed routes on banana lack the older `PUT /api/items/{id}/parent`
+operation. Existing rows cannot be reparented. Add subtask uses quick
+creation with `parentId`. Move to bottom sends one complete order, moving
+the selected subtree after its last sibling without changing any parent.
 
-**Phone:** the same two entries in the ⋯ menu (`todoNewParent`, `canMoveOut`, the web's
-rules). The row moves at once where the server will put it (`withParent`). It's
-**menu only, no swipe**: the Todo tab lets the pager swipe between tabs, and a sideways row
-swipe would fight it.
+A failed write drops out of the optimistic queue. Other edits stay visible
+while a full day fetch reconciles any partial server changes. A task that
+still fails can be hidden with its descendants until manual refresh. This
+only affects the open tab. The cache and server retain the rows. The live
+controller exposes ordinary DELETE with no force parameter.
